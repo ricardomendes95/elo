@@ -38,6 +38,10 @@ pub struct Session {
     busy_monitor: bool,
     /// Arquivos sendo enviados agora.
     sending_files: u32,
+    /// Último estado de "Bloquear entrada" informado pelo host (começa desligado).
+    input_blocked: bool,
+    /// Pedido de bloqueio/desbloqueio aguardando resposta do host (desde quando).
+    block_pending: Option<Instant>,
 }
 
 impl Session {
@@ -64,6 +68,8 @@ impl Session {
             busy_sas: false,
             busy_monitor: false,
             sending_files: 0,
+            input_blocked: false,
+            block_pending: None,
         }
     }
 }
@@ -82,6 +88,7 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
         match key {
             "sas" => session.busy_sas = false,
             "monitor" => session.busy_monitor = false,
+            "block" => session.block_pending = None,
             "file" => session.sending_files = session.sending_files.saturating_sub(1),
             _ => {}
         }
@@ -112,6 +119,13 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
                 }
             }
             Ok(ControllerEvent::ScreenChanged { .. }) => {}
+            Ok(ControllerEvent::InputBlocked { on, error }) => {
+                session.input_blocked = on;
+                session.block_pending = None;
+                if let Some(e) = error {
+                    new_toasts.push((format!("Não consegui alterar o bloqueio de entrada: {e}"), true));
+                }
+            }
             Ok(ControllerEvent::Monitors(list)) => session.monitors = list,
             Ok(ControllerEvent::Chat(text)) => {
                 session.chat.push(format!("host: {text}"));
@@ -154,6 +168,15 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
     let mut disconnect = false;
     let mut select_monitor: Option<u32> = None;
     let mut sas = false;
+    let mut toggle_block: Option<bool> = None;
+    // Sem resposta em 4 s: o host provavelmente é de uma versão antiga.
+    if session.block_pending.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
+        session.block_pending = None;
+        new_toasts.push(("O PC remoto não respondeu; ele pode estar com uma versão antiga do Elo.".to_string(), true));
+    }
+    if session.block_pending.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
 
     // ---- toolbar ----
     if !session.fullscreen {
@@ -195,6 +218,19 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
                         ui.spinner();
                     } else if ui.button("Ctrl+Alt+Del").on_hover_text("Requer o serviço do Windows no outro computador").clicked() {
                         sas = true;
+                    }
+                    let block_tip = "Impede que quem está no PC remoto use mouse e teclado enquanto você acessa. Ctrl+Alt+Del no PC remoto continua funcionando.";
+                    if !can_control {
+                        ui.add_enabled(false, egui::Button::new("Bloquear entrada")).on_disabled_hover_text("Esta sessão é somente visualização.");
+                    } else if session.block_pending.is_some() {
+                        ui.add_enabled(false, egui::Button::new("Bloquear entrada: aguardando…")).on_disabled_hover_text(block_tip);
+                        ui.spinner();
+                    } else if ui
+                        .selectable_label(session.input_blocked, if session.input_blocked { "Desbloquear entrada" } else { "Bloquear entrada" })
+                        .on_hover_text(block_tip)
+                        .clicked()
+                    {
+                        toggle_block = Some(!session.input_blocked);
                     }
                     let audio = session.handle.audio();
                     if ui
@@ -423,6 +459,17 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
                 .map_err(|e| format!("Não consegui enviar Ctrl+Alt+Del: {e}"));
             let _ = tx.send(("sas", res));
             c.request_repaint();
+        });
+    }
+    if let Some(on) = toggle_block {
+        let h = h.clone();
+        session.block_pending = Some(Instant::now());
+        let (tx, c) = (session.res_tx.clone(), ctx.clone());
+        app.rt.spawn(async move {
+            if let Err(e) = h.set_block_input(on).await {
+                let _ = tx.send(("block", Err(format!("Não consegui enviar o pedido de bloqueio: {e}"))));
+                c.request_repaint();
+            }
         });
     }
     if !to_send.is_empty() {

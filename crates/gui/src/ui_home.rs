@@ -185,6 +185,7 @@ fn address_bar(app: &mut App, ui: &mut egui::Ui) {
 fn page_home(app: &mut App, ui: &mut egui::Ui) {
     let pal = app.pal;
     if cfg!(windows) {
+        update_card(app, ui);
         install_card(app, ui);
     }
     if app.config.open_access {
@@ -304,6 +305,59 @@ pub fn run_install(app: &mut App, ctx: &egui::Context) {
             .map(|()| "Instalando… confirme no UAC. A instalação roda em segundo plano.".to_string())
             .map_err(|e| format!("Não foi possível iniciar a instalação: {e}"))
     });
+}
+
+/// Cartão "Nova versão disponível" (ver `update.rs`): baixa, troca o exe e
+/// reabre o Elo. Some enquanto não houver versão nova.
+fn update_card(app: &mut App, ui: &mut egui::Ui) {
+    let Some(release) = app.update_available.lock().unwrap().clone() else {
+        return;
+    };
+    let pal = app.pal;
+    let updating = app.is_busy("update");
+    let mut do_update = false;
+    card(ui, &pal, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            egui::RichText::new(format!("Nova versão disponível: {}", release.version))
+                .strong()
+                .size(15.0)
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Você está usando a versão {}. Ao atualizar, o Elo baixa a versão nova, fecha (encerrando \
+                 sessões em andamento) e abre de novo já atualizado.{}",
+                env!("CARGO_PKG_VERSION"),
+                if crate::install::is_installed() { " O Windows pedirá confirmação (UAC)." } else { "" },
+            ))
+            .color(pal.muted),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if action_button(ui, &pal, updating, true, "  Atualizar agora  ", "Baixando atualização…").clicked() {
+                do_update = true;
+            }
+            if !release.page_url.is_empty() && ui.link("Ver novidades").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&release.page_url));
+            }
+        });
+    });
+    if do_update {
+        let rt = app.rt.handle().clone();
+        let tray_hwnd = app.tray.as_ref().map_or(0, |t| t.hwnd());
+        app.run_bg(ui.ctx(), "update", move || {
+            crate::update::download_and_launch(&rt, &release).map_err(|e| format!("Não foi possível atualizar: {e}"))?;
+            // O auxiliar espera este Elo fechar para trocar o exe.
+            if !crate::tray::post_quit(tray_hwnd) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::process::exit(0);
+            }
+            Ok("Atualizando… o Elo vai reabrir em instantes.".to_string())
+        });
+    }
+    ui.add_space(12.0);
 }
 
 /// Cartão no topo da tela inicial para instalar o Elo no Windows (um clique →

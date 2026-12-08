@@ -23,11 +23,14 @@ mod ipc;
 mod keymap;
 mod logging;
 mod logo_pixels;
+#[cfg(windows)]
+mod mesa;
 mod power;
 #[cfg(windows)]
 mod service;
 mod theme;
 mod tray;
+mod update;
 mod ui_home;
 mod ui_manual;
 mod ui_session;
@@ -82,6 +85,10 @@ fn main() -> anyhow::Result<()> {
             install::run_install();
             return Ok(());
         }
+        if args.iter().any(|a| a == "--apply-update") {
+            logging::init(&config::config_dir());
+            return update::run_helper(&args);
+        }
         if args.iter().any(|a| a == "--uninstall-app") {
             install::run_uninstall();
             return Ok(());
@@ -98,6 +105,43 @@ fn main() -> anyhow::Result<()> {
     let start_hidden = std::env::args().any(|a| a == "--tray");
 
     logging::init(&config::config_dir());
+    // Renderizador: OpenGL (glow) por padrão, que é o que sempre funcionou. Em
+    // máquinas sem OpenGL 2.0+ (VM sem driver 3D, "Adaptador de Vídeo Básico da
+    // Microsoft", GPU antiga) o glow falha antes de abrir a janela; aí tentamos
+    // de novo com wgpu (Direct3D 12) e, por fim, com o Mesa (ver `mesa.rs`). `ELO_RENDERER=wgpu` força o wgpu.
+    let force_wgpu = std::env::var("ELO_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("wgpu"));
+    let first = if force_wgpu { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
+    let result = run_gui(first, start_hidden).or_else(|first_err| {
+        if first != eframe::Renderer::Glow {
+            return Err(first_err);
+        }
+        tracing::warn!("OpenGL indisponível ({first_err}); tentando o renderizador wgpu");
+        run_gui(eframe::Renderer::Wgpu, start_hidden)
+            .map_err(|e| anyhow::anyhow!("OpenGL: {first_err}\nwgpu: {e}"))
+    });
+    // Último recurso: OpenGL por software (Mesa) numa cópia do Elo. Só chega
+    // aqui se o OpenGL do sistema e o wgpu falharam.
+    #[cfg(windows)]
+    let result = result.or_else(|e| {
+        if mesa::already_tried() {
+            return Err(e);
+        }
+        match mesa::relaunch() {
+            Ok(()) => Ok(()),
+            Err(me) => Err(anyhow::anyhow!("{e}\nMesa: {me}")),
+        }
+    });
+    if let Err(e) = &result {
+        tracing::error!("Não foi possível abrir a janela: {e}");
+        #[cfg(windows)]
+        show_startup_error(&e.to_string());
+    }
+    result.map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
+}
+
+/// Abre a janela principal com o renderizador pedido e roda até ela fechar.
+fn run_gui(renderer: eframe::Renderer, start_hidden: bool) -> anyhow::Result<()> {
+    tracing::info!("Renderizador: {renderer}");
     let icon = egui::IconData { rgba: logo_pixels::render_icon(64), width: 64, height: 64 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -106,10 +150,36 @@ fn main() -> anyhow::Result<()> {
             .with_title("Elo")
             .with_visible(!start_hidden)
             .with_icon(Arc::new(icon)),
+        renderer,
         ..Default::default()
     };
     eframe::run_native("elo", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
-        .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Mostra o motivo da falha ao abrir a janela (o app é GUI, sem console: sem
+/// isso ele simplesmente "não abre").
+#[cfg(windows)]
+fn show_startup_error(err: &str) {
+    let text = format!(
+        "O Elo não conseguiu abrir a janela neste computador.\n\n{err}\n\n\
+         Normalmente isso indica driver de vídeo ausente ou muito antigo. \
+         Atualize o driver da placa de vídeo e tente de novo.\n\nLog: {}",
+        logging::log_dir().display()
+    );
+    show_message_box(&text);
+}
+
+/// Caixa de mensagem de erro do Windows (para quando não há janela do app).
+#[cfg(windows)]
+pub fn show_message_box(text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("Elo"));
+    unsafe {
+        MessageBoxW(windows::Win32::Foundation::HWND::default(), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR);
+    }
 }
 
 /// Acha o `HWND` da janela principal desta thread (a do eframe/winit). As
@@ -459,6 +529,8 @@ pub struct App {
     pub main_hwnd: Arc<AtomicIsize>,
     /// Já avisamos uma vez que o app ficou na bandeja ao fechar.
     pub tray_notice_shown: bool,
+    /// Versão nova encontrada nas releases do GitHub (ver `update.rs`).
+    pub update_available: update::Available,
     /// Mantém a janela sempre no topo durante uma sessão de controle.
     pub always_on_top: bool,
     /// Chamado de qualquer thread quando chega um pedido de aprovação: balão na
@@ -537,7 +609,7 @@ impl App {
                 ctx.request_repaint();
             })
         };
-        App {
+        let mut app = Self {
             attention,
             approval_arrived: false,
             host_busy: Arc::new(AtomicBool::new(false)),
@@ -604,7 +676,10 @@ impl App {
             main_hwnd,
             tray_notice_shown: false,
             always_on_top: false,
-        }
+            update_available: Arc::new(Mutex::new(None)),
+        };
+        app.update_available = update::spawn_checker(&app.rt, egui_ctx.clone());
+        app
     }
 
     /// Processa cliques/menu da bandeja: mostrar a janela ou sair de verdade.

@@ -579,6 +579,7 @@ where
     // Receive loop.
     let mut incoming: Option<IncomingFile> = None;
     let mut area = area0;
+    let mut blocked = false;
     // The cancel sender lives in the HostSessionHandle; if nobody kept it, the
     // channel just closes — that must not end the session.
     let mut cancel_alive = true;
@@ -654,6 +655,24 @@ where
                     }
                 }
             }
+            SessionMsg::BlockInput { on } => {
+                let (state, error) = if !permissions.control {
+                    (blocked, Some("sem permissão de controle".to_string()))
+                } else {
+                    match input.set_block_local(on) {
+                        Ok(()) => {
+                            blocked = on;
+                            info!(peer = %peer.name, on, "entrada local {}", if on { "bloqueada" } else { "desbloqueada" });
+                            (on, None)
+                        }
+                        Err(e) => {
+                            warn!(error = %e, on, "set_block_local falhou");
+                            (blocked, Some(e.to_string()))
+                        }
+                    }
+                };
+                let _ = out_tx.send(encode_msg(&SessionMsg::InputBlocked { on: state, error })).await;
+            }
             SessionMsg::Clipboard(text) => {
                 if let Some(c) = &clipboard {
                     c.set(text);
@@ -706,6 +725,16 @@ where
         }
     };
 
+    // Never leave the host's keyboard/mouse locked after the session ends
+    // (normal end, error, cancel, or replaced by another session).
+    if blocked {
+        if let Err(e) = input.set_block_local(false) {
+            warn!(error = %e, "falha ao desbloquear a entrada local");
+        } else {
+            info!(peer = %peer.name, "entrada local desbloqueada (fim da sessão)");
+        }
+    }
+    drop(input);
     capturer.abort();
     writer.abort();
     clip_task.abort();

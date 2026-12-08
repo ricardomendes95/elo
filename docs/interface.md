@@ -100,7 +100,7 @@ Quando uma conexão de saída fica ativa (a barra lateral some; a janela mostra 
 
 - **Barra de ferramentas**: ponto verde, rótulo do alvo, **fingerprint** do computador remoto (dica: conferir com
   Configurações → Sobre lá), "somente visualização" se não houver controle, seletor de **Monitor** (aparece com mais de 1 monitor),
-  **Ctrl+Alt+Del** (só com controle; requer o serviço do Windows no outro computador), **Som: ligado/mudo**,
+  **Ctrl+Alt+Del** (só com controle; requer o serviço do Windows no outro computador), **Bloquear entrada / Desbloquear entrada** (só com controle; trava o mouse e o teclado físicos do PC remoto enquanto você acessa, com "aguardando…" até o host responder e aviso se ele não responder em 4 s; Ctrl+Alt+Del no PC remoto continua funcionando), **Som: ligado/mudo**,
   **Tela cheia** (também **F11**; o Esc não sai da tela cheia, é enviado ao remoto), **Manter no topo** (deixa a janela
   da sessão acima das outras, `ViewportCommand::WindowLevel(AlwaysOnTop)`; volta a Normal ao desconectar), **Chat**,
   **Desconectar**.

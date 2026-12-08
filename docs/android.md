@@ -63,7 +63,7 @@ export JAVA_HOME=/caminho/do/jdk-17
 ### Barra de ações da sessão
 
 Teclado · Teclas especiais · Modo de toque (Direto ⇄ Touchpad) · Monitor (só com 2+ monitores; envia `SelectMonitor`) ·
-Ctrl+Alt+Del (`SendSas`; requer o serviço do Elo no Windows) · Som (liga/desliga localmente) · Enviar área de
+Ctrl+Alt+Del (`SendSas`; requer o serviço do Elo no Windows) · Bloquear/Desbloquear entrada (menu Comandos; bloqueia mouse e teclado físicos do PC; mostra o último estado informado pelo host, "Aguardando…" enquanto pendente e avisa se o host não responder em 4 s) · Som (liga/desliga localmente) · Enviar área de
 transferência (texto local → `Clipboard`) · Chat (folha inferior, com contador de não lidas) · Enviar arquivo (seletor
 do sistema; até 64 MB, vai para a pasta de downloads do host) · Informações (tamanho, permissões, impressão digital do
 host, resumo dos gestos) · Desconectar (com confirmação; o botão Voltar também pergunta).
@@ -146,11 +146,11 @@ Pacote Kotlin gerado: `io.github.ricardomendes95.elo.ffi`.
   - `isOnline(target, lan, directory): Boolean`.
 - `Session` — métodos **não bloqueantes** (enfileiram em ordem): `info()`, `mouseMove(x, y)`,
   `mouseButton(button: 0 esq./1 dir./2 meio, down)`, `scroll(dx, dy)` (em "cliques"; o host multiplica por 120),
-  `key(vk, down)`, `char(codePoint)`, `text(s)`, `pointer(x, y)`, `chat(text)`, `selectMonitor(i)`, `sendSas()`,
+  `key(vk, down)`, `char(codePoint)`, `text(s)`, `pointer(x, y)`, `chat(text)`, `selectMonitor(i)`, `sendSas()`, `setBlockInput(on)` (resposta em `onInputBlocked(on, error)`),
   `setAudio(on)`, `sendClipboard(text)` (≤ 1 MiB), `sendFile(name, bytes)`, `hangup()` (encerra; `close()` é o
   `AutoCloseable` gerado pelo UniFFI, que só libera o objeto).
 - `SessionListener` (implementado em Kotlin, chamado em thread de fundo): `onVideoH264`, `onVideoBgra`,
-  `onScreenChanged`, `onMonitors`, `onAudio`, `onClipboard`, `onChat`, `onFileReceived`, `onDisconnected` (último).
+  `onScreenChanged`, `onMonitors`, `onAudio`, `onClipboard`, `onChat`, `onInputBlocked`, `onFileReceived`, `onDisconnected` (último).
 - `SessionInfo { width, height, control, fileTransfer, clipboard, audio, fingerprint }`, `Monitor { index, name, x, y,
   width, height, primary, current }`.
 - `Discovery()` (descoberta na LAN): `start()` (começa a escutar; erro se o bind falhar), `devices(): List<DiscoveredDevice>`

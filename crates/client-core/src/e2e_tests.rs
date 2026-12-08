@@ -126,6 +126,110 @@ async fn full_session_input_chat_and_file() {
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
 
+/// An input sink whose `set_block_local` just flips a shared flag.
+struct BlockableInput(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::InputSink for BlockableInput {
+    fn inject(&mut self, _ev: InputEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn set_block_local(&mut self, on: bool) -> anyhow::Result<()> {
+        self.0.store(on, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+async fn expect_input_blocked(rx: &mut Receiver<ControllerEvent>) -> (bool, Option<String>) {
+    for _ in 0..200 {
+        if let ControllerEvent::InputBlocked { on, error } = next_event(rx).await {
+            return (on, error);
+        }
+    }
+    panic!("never received InputBlocked");
+}
+
+async fn block_session<I: crate::InputSink + 'static>(
+    device_id: &str,
+    permissions: Permissions,
+    input: I,
+) -> (crate::controller::ControllerHandle, Receiver<ControllerEvent>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let relay = start_relay().await;
+    let tmp = std::env::temp_dir();
+    let host = tokio::spawn(run_host(
+        HostConfig {
+            relay: relay.clone(),
+            device_id: device_id.into(),
+            keypair: elo_session::generate_keypair().unwrap(),
+            password: "pw".into(),
+            permissions,
+            fps: 15,
+            download_dir: tmp.clone(),
+        },
+        MockCapture::new(64, 64),
+        input,
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (h, ev) = run_controller(ControllerConfig {
+        relay,
+        target_id: device_id.into(),
+        keypair: elo_session::generate_keypair().unwrap(),
+        password: "pw".into(),
+        download_dir: tmp,
+    })
+    .await
+    .expect("controller failed to connect");
+    (h, ev, host)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_input_round_trip_and_unblock_on_disconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let (h, mut ev, _host) = block_session("555000111", Permissions::FULL, BlockableInput(flag.clone())).await;
+
+    h.set_block_input(true).await.unwrap();
+    assert_eq!(expect_input_blocked(&mut ev).await, (true, None));
+    assert!(flag.load(Ordering::SeqCst));
+
+    h.set_block_input(false).await.unwrap();
+    assert_eq!(expect_input_blocked(&mut ev).await, (false, None));
+    assert!(!flag.load(Ordering::SeqCst));
+
+    // Block again and drop the session: the host must release the block.
+    h.set_block_input(true).await.unwrap();
+    assert_eq!(expect_input_blocked(&mut ev).await, (true, None));
+    h.close();
+    let mut released = false;
+    for _ in 0..100 {
+        if !flag.load(Ordering::SeqCst) {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(released, "host kept the input blocked after the session ended");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_input_reports_unsupported_and_missing_permission() {
+    // Default `set_block_local` (RecordingInput) -> error, state stays off.
+    let (h, mut ev, _host) = block_session("555000222", Permissions::FULL, RecordingInput::default()).await;
+    h.set_block_input(true).await.unwrap();
+    let (on, err) = expect_input_blocked(&mut ev).await;
+    assert!(!on);
+    assert!(err.is_some());
+
+    // View-only permissions -> refused even if the sink supports it.
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let view_only = Permissions { control: false, ..Permissions::FULL };
+    let (h, mut ev, _host2) = block_session("555000333", view_only, BlockableInput(flag.clone())).await;
+    h.set_block_input(true).await.unwrap();
+    let (on, err) = expect_input_blocked(&mut ev).await;
+    assert!(!on);
+    assert!(err.is_some());
+    assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_password_is_rejected() {
     let relay = start_relay().await;

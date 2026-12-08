@@ -81,6 +81,9 @@ pub enum ControllerEvent {
     /// Text the host copied. Emitido no modo raw e também no modo desktop
     /// (neste, o texto já foi aplicado no clipboard local; o evento é só aviso).
     Clipboard(String),
+    /// The host's real input-block state after [`ControllerHandle::set_block_input`];
+    /// `error` is set when it could not be applied.
+    InputBlocked { on: bool, error: Option<String> },
     Disconnected,
 }
 
@@ -121,6 +124,12 @@ impl ControllerHandle {
     /// Ctrl+Alt+Del on the host.
     pub async fn send_sas(&self) -> Result<()> {
         self.send(SessionMsg::SendSas).await
+    }
+
+    /// Block/unblock the host's physical mouse and keyboard. The host answers
+    /// with [`ControllerEvent::InputBlocked`].
+    pub async fn set_block_input(&self, on: bool) -> Result<()> {
+        self.send(SessionMsg::BlockInput { on }).await
     }
 
     /// Mute/unmute the host's audio locally.
@@ -396,6 +405,9 @@ where
                 }
                 SessionMsg::Monitors { list } => {
                     let _ = ev_tx.send(ControllerEvent::Monitors(list)).await;
+                }
+                SessionMsg::InputBlocked { on, error } => {
+                    let _ = ev_tx.send(ControllerEvent::InputBlocked { on, error }).await;
                 }
                 SessionMsg::Audio { rate, channels, pcm } if raw => {
                     if audio_flag.load(Ordering::Relaxed) {

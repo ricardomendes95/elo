@@ -12,6 +12,7 @@
 //! * Every Win32 call is `unsafe`; each unsafe block is small and documented.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use crate::{Capture, InputSink};
 use elo_protocol::{InputEvent, MonitorInfo, MouseButton};
 
 use windows::core::{s, w, Interface};
-use windows::Win32::Foundation::{FreeLibrary, BOOL, HMODULE};
+use windows::Win32::Foundation::{FreeLibrary, BOOL, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -47,9 +48,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CallNextHookEx, GetMessageW, GetSystemMetrics, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MONITORINFOF_PRIMARY,
+    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT, WM_TIMER, WM_USER,
 };
 
 /// One mouse-wheel notch, per Win32 (`WHEEL_DELTA`).
@@ -575,6 +580,8 @@ pub struct SendInputSink {
     area_w: u32,
     area_h: u32,
     jobs: std_mpsc::Sender<InputJob>,
+    /// Thread dos hooks que bloqueiam a entrada física (só existe enquanto bloqueado).
+    block: Option<BlockThread>,
 }
 
 /// One batch of events for the input thread, plus where to report the result.
@@ -627,7 +634,7 @@ impl SendInputSink {
         if let Err(e) = std::thread::Builder::new().name("elo-input".into()).spawn(move || input_thread(rx)) {
             tracing::warn!(error = %e, "não foi possível criar o thread de input");
         }
-        Self { area_x: 0, area_y: 0, area_w: width.max(1), area_h: height.max(1), jobs: tx }
+        Self { area_x: 0, area_y: 0, area_w: width.max(1), area_h: height.max(1), jobs: tx, block: None }
     }
 
     /// Send prepared `INPUT`s on the current input desktop (via the input thread).
@@ -746,6 +753,18 @@ impl InputSink for SendInputSink {
         self.area_h = height.max(1);
     }
 
+    fn set_block_local(&mut self, on: bool) -> Result<()> {
+        if on {
+            if self.block.is_none() {
+                self.block = Some(BlockThread::start()?);
+            }
+        } else {
+            // Drop = WM_QUIT + join: the thread removes the hooks before exiting.
+            self.block = None;
+        }
+        Ok(())
+    }
+
     fn send_sas(&mut self) -> Result<()> {
         // SendSAS only works from the service process itself (session 0), not
         // from the SYSTEM worker in the user's session: ask the service via a
@@ -754,6 +773,174 @@ impl InputSink for SendInputSink {
             return Ok(());
         }
         send_sas_now()
+    }
+}
+
+// ===========================================================================
+// Block local (physical) input
+// ===========================================================================
+
+/// How many sessions are blocking physical input (one `BlockThread` each). A
+/// counter, not a flag: when a new session replaces an old one, the old one
+/// ending must not undo the new one's block. Global because the hook
+/// procedures are plain `extern "system"` functions without context.
+static BLOCK_LOCAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Low-level keyboard hook: swallow events that were not injected (Elo injects
+/// through `SendInput`, which sets `LLKHF_INJECTED`). Ctrl+Alt+Del never reaches
+/// this hook, which is intended (the local user's way out).
+unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && BLOCK_LOCAL.load(Ordering::Relaxed) > 0 && lparam.0 != 0 {
+        // SAFETY: for WH_KEYBOARD_LL with code >= 0, lparam points to a KBDLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if info.flags.0 & LLKHF_INJECTED.0 == 0 {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: forwarding the hook arguments unchanged; the hook handle is ignored by the system.
+    unsafe { CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam) }
+}
+
+/// Low-level mouse hook: same rule with `LLMHF_INJECTED`.
+unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && BLOCK_LOCAL.load(Ordering::Relaxed) > 0 && lparam.0 != 0 {
+        // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to an MSLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if info.flags & LLMHF_INJECTED == 0 {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: as above.
+    unsafe { CallNextHookEx(HHOOK(std::ptr::null_mut()), code, wparam, lparam) }
+}
+
+/// Name of the current input desktop, without attaching to it.
+fn input_desktop_name() -> Option<String> {
+    // SAFETY: OpenInputDesktop returns an owned handle or an error.
+    let desk = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_GENERIC_ALL) }.ok()?;
+    let name = desktop_name(desk);
+    // SAFETY: `desk` is our own handle, not attached to any thread.
+    unsafe {
+        let _ = CloseDesktop(desk);
+    }
+    name
+}
+
+fn install_block_hooks() -> Result<(HHOOK, HHOOK)> {
+    // SAFETY: plain Win32 calls; the hook procedures live for the whole process.
+    unsafe {
+        let module = GetModuleHandleW(None).map_err(|e| anyhow!("GetModuleHandleW: {e}"))?;
+        let hinst = HINSTANCE(module.0);
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), hinst, 0)
+            .map_err(|e| anyhow!("SetWindowsHookExW(WH_KEYBOARD_LL): {e}"))?;
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0) {
+            Ok(ms) => Ok((kb, ms)),
+            Err(e) => {
+                let _ = UnhookWindowsHookEx(kb);
+                Err(anyhow!("SetWindowsHookExW(WH_MOUSE_LL): {e}"))
+            }
+        }
+    }
+}
+
+fn remove_block_hooks(hooks: (HHOOK, HHOOK)) {
+    // SAFETY: both handles came from SetWindowsHookExW on this thread.
+    unsafe {
+        let _ = UnhookWindowsHookEx(hooks.0);
+        let _ = UnhookWindowsHookEx(hooks.1);
+    }
+}
+
+/// Id of the desktop-follow timer on the hook thread.
+const BLOCK_TIMER_ID: usize = 1;
+
+/// Body of the hook thread: attach to the input desktop, install the hooks and
+/// pump messages until `WM_QUIT`. Every 500 ms checks whether the input desktop
+/// changed (lock screen / UAC) and, if so, re-attaches and reinstalls the hooks
+/// (`SetThreadDesktop` fails while the thread has hooks).
+fn block_thread(ready: std_mpsc::SyncSender<Result<u32>>) {
+    ensure_input_desktop();
+    let hooks = match install_block_hooks() {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let mut hooks = Some(hooks);
+    let mut msg = MSG::default();
+    // SAFETY: force creation of this thread's message queue, so that
+    // PostThreadMessageW(WM_QUIT) from another thread cannot fail; then a
+    // thread timer (no window) drives the desktop check.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), WM_USER, WM_USER, PM_NOREMOVE);
+        SetTimer(HWND(std::ptr::null_mut()), BLOCK_TIMER_ID, 500, None);
+    }
+    // SAFETY: trivial.
+    let tid = unsafe { GetCurrentThreadId() };
+    let _ = ready.send(Ok(tid));
+    // SAFETY: standard message loop; `msg` is valid for the calls.
+    unsafe {
+        while GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0).0 > 0 {
+            if msg.message == WM_TIMER && msg.wParam.0 == BLOCK_TIMER_ID {
+                let current = input_desktop_name();
+                let attached = CURRENT_DESKTOP.with(|c| c.borrow().as_ref().map(|(_, n)| n.clone()));
+                if current.is_some() && current != attached {
+                    if let Some(h) = hooks.take() {
+                        remove_block_hooks(h);
+                    }
+                    ensure_input_desktop();
+                    match install_block_hooks() {
+                        Ok(h) => hooks = Some(h),
+                        Err(e) => tracing::warn!(error = %e, "não foi possível reinstalar os hooks de bloqueio"),
+                    }
+                }
+            }
+        }
+        let _ = KillTimer(HWND(std::ptr::null_mut()), BLOCK_TIMER_ID);
+    }
+    if let Some(h) = hooks.take() {
+        remove_block_hooks(h);
+    }
+}
+
+/// Owns the hook thread; dropping it ends the thread (removing the hooks).
+struct BlockThread {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BlockThread {
+    fn start() -> Result<Self> {
+        let (tx, rx) = std_mpsc::sync_channel::<Result<u32>>(1);
+        let join = std::thread::Builder::new()
+            .name("elo-block-input".into())
+            .spawn(move || block_thread(tx))
+            .context("não foi possível criar o thread de bloqueio de entrada")?;
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(thread_id)) => {
+                BLOCK_LOCAL.fetch_add(1, Ordering::SeqCst);
+                Ok(Self { thread_id, join: Some(join) })
+            }
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => bail!("o thread de bloqueio de entrada não respondeu"),
+        }
+    }
+}
+
+impl Drop for BlockThread {
+    fn drop(&mut self) {
+        BLOCK_LOCAL.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: the target thread's queue exists (created before `start` returned).
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }
 

@@ -1570,12 +1570,14 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "parking_lot",
  "percent-encoding",
+ "pollster 0.3.0",
  "raw-window-handle",
  "static_assertions",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "wgpu",
  "winapi",
  "windows-sys 0.52.0",
  "winit",
@@ -1651,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "elo-android"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1668,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "elo-client"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "elo-client-core",
@@ -1684,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "elo-client-core"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1714,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "elo-gui"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1728,6 +1730,7 @@ dependencies = [
  "qrcode",
  "rand 0.8.8",
  "rfd",
+ "ruzstd",
  "serde",
  "serde_json",
  "tokio",
@@ -1740,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "elo-p2p"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "iroh",
@@ -1749,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "elo-protocol"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "bincode",
  "serde",
@@ -1758,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "elo-relay"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1771,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "elo-session"
-version = "0.3.5"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "snow",
@@ -4372,6 +4375,12 @@ dependencies = [
 
 [[package]]
 name = "pollster"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22686f4785f02a4fcc856d3b3bb19bf6c8160d103f7a99cc258bddd0251dc7f2"
+
+[[package]]
+name = "pollster"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
@@ -4772,7 +4781,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
- "pollster",
+ "pollster 0.4.0",
  "raw-window-handle",
  "urlencoding",
  "wasm-bindgen",
@@ -4922,6 +4931,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "ryu"
@@ -5978,6 +5996,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+
+[[package]]
 name = "type-map"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6544,6 +6568,7 @@ dependencies = [
  "document-features",
  "js-sys",
  "log",
+ "naga",
  "parking_lot",
  "profiling",
  "raw-window-handle",
@@ -6592,6 +6617,7 @@ dependencies = [
  "arrayvec",
  "ash",
  "bitflags 2.13.2",
+ "block",
  "cfg_aliases 0.1.1",
  "core-graphics-types",
  "glow 0.13.1",

@@ -70,6 +70,8 @@ Definido em `crates/protocol/src/session.rs`. Helpers `encode_msg`/`decode_msg`.
 | 24 | `Caps { h264: bool, audio: bool }` | controller → host | v2 |
 | 25 | `FrameH264 { width: u32, height: u32, key: bool, data: Vec<u8> }` | host → controller | v2 |
 | 26 | `Audio { rate: u32, channels: u16, pcm: Vec<u8> }` | host → controller | v2 |
+| 27 | `BlockInput { on: bool }` | controller → host | v2 (acrescentada) |
+| 28 | `InputBlocked { on: bool, error: Option<String> }` | host → controller | v2 (acrescentada) |
 
 Semântica:
 
@@ -87,6 +89,17 @@ Semântica:
 - `SendSas`: Ctrl+Alt+Del. O host só age se `permissions.control`; exige o serviço do
   Windows (ver [acesso-nao-supervisionado.md](acesso-nao-supervisionado.md)). Se falhar, o host
   responde com um `Chat` de texto `[Ctrl+Alt+Del indisponível: …]`.
+- `BlockInput { on }`: o controller pede para bloquear (`on = true`) ou liberar (`on = false`) o mouse e o
+  teclado **físicos** do host; a entrada injetada pelo Elo continua passando. O host só age se
+  `permissions.control` e se o sistema suporta (hoje: Windows, via hooks de baixo nível). O estado começa
+  **desligado** em toda sessão, e o host sempre libera o bloqueio ao fim da sessão (normal, erro, cancelamento ou
+  substituída por outra). Ctrl+Alt+Del local não é bloqueável (saída de segurança do usuário no host).
+  O host **sempre responde** com `InputBlocked`, inclusive em falha. Um host antigo não decodifica a variante e a
+  ignora sem responder: o controller deve usar um timeout (o desktop espera 4 s) e avisar que o host pode ser de
+  versão antiga.
+- `InputBlocked { on, error }`: resposta do host a cada `BlockInput`. `on` é o estado **real** após o pedido
+  (em falha continua o estado anterior, normalmente `false`). `error` é `None` em sucesso; senão traz o texto do
+  motivo (ex.: `"sem permissão de controle"`, `"não suportado neste sistema"`, ou a falha do Windows).
 - `Caps`: o que o controller suporta (H.264 e reprodução de áudio).
 - `FrameH264`: um frame H.264 em Annex-B (ver seção 3). `width`/`height` são os do
   host (podem ser ímpares); o fluxo H.264 em si carrega o tamanho **par**.
@@ -209,7 +222,7 @@ Regras de bytes:
 - `SessionMsg`: `0=AuthRequired, 1=AuthSubmit, 2=AuthOk, 3=AuthFailed, 4=Permissions, 5=ScreenInfo, 6=Frame,
   7=Input, 8=Chat, 9=FileOffer, 10=FileAccept, 11=FileChunk, 12=FileDone, 13=FileCancel, 14=Ping, 15=Pong,
   16=TwoFaRequired, 17=TwoFaSubmit, 18=Hello, 19=Pointer, 20=Clipboard, 21=Monitors, 22=SelectMonitor,
-  23=SendSas, 24=Caps, 25=FrameH264, 26=Audio`.
+  23=SendSas, 24=Caps, 25=FrameH264, 26=Audio, 27=BlockInput, 28=InputBlocked`.
 - `InputEvent`: `0=MouseMove, 1=MouseButton, 2=Scroll, 3=Key, 4=Char`.
 - `MouseButton`: `0=Left, 1=Right, 2=Middle`.
 

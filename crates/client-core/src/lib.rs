@@ -41,6 +41,7 @@ pub mod rendezvous;
 pub mod shortid;
 pub mod totp;
 pub mod transfer;
+pub mod update;
 
 #[cfg(test)]
 mod e2e_tests;
@@ -75,6 +76,11 @@ pub trait InputSink: Send {
     /// host (Windows service).
     fn send_sas(&mut self) -> Result<()> {
         anyhow::bail!("Ctrl+Alt+Del is not available on this host")
+    }
+    /// Block (`on`) or unblock the host's *physical* mouse and keyboard; input
+    /// injected by Elo keeps working. Must be undone when the sink is dropped.
+    fn set_block_local(&mut self, _on: bool) -> Result<()> {
+        anyhow::bail!("não suportado neste sistema")
     }
 }
 

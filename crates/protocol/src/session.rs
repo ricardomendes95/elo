@@ -148,6 +148,12 @@ pub enum SessionMsg {
     FrameH264 { width: u32, height: u32, key: bool, data: Vec<u8> },
     /// Host -> controller: PCM audio, signed 16-bit little-endian, interleaved.
     Audio { rate: u32, channels: u16, pcm: Vec<u8> },
+    /// Controller -> host: block (`on`) or unblock the host's physical mouse and
+    /// keyboard. Needs `permissions.control`. Answered with `InputBlocked`.
+    BlockInput { on: bool },
+    /// Host -> controller: the real state after a `BlockInput`; `error` is set
+    /// when the request could not be honoured.
+    InputBlocked { on: bool, error: Option<String> },
 }
 
 /// One of the host's displays.
@@ -180,6 +186,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn block_input_variant_indices_are_stable() {
+        let b = bincode::serialize(&SessionMsg::BlockInput { on: true }).unwrap();
+        assert_eq!(b, [27, 0, 0, 0, 1]);
+        let b = bincode::serialize(&SessionMsg::InputBlocked { on: true, error: None }).unwrap();
+        assert_eq!(b, [28, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
     fn session_msg_roundtrips_via_bincode() {
         let msgs = vec![
             SessionMsg::AuthRequired { salt: [7u8; 16] },
@@ -200,6 +214,8 @@ mod tests {
             SessionMsg::FileOffer { id: 1, name: "a.txt".into(), size: 5 },
             SessionMsg::FileChunk { id: 1, offset: 0, data: vec![1, 2, 3, 4, 5] },
             SessionMsg::FileDone { id: 1 },
+            SessionMsg::BlockInput { on: true },
+            SessionMsg::InputBlocked { on: false, error: Some("x".into()) },
         ];
         for m in msgs {
             let bytes = bincode::serialize(&m).unwrap();

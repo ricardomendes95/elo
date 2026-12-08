@@ -95,6 +95,9 @@ pub trait SessionListener: Send + Sync {
     /// Texto copiado no host.
     fn on_clipboard(&self, text: String);
     fn on_chat(&self, text: String);
+    /// Estado real do bloqueio de entrada no host, após `set_block_input`. `error` vem preenchido
+    /// quando o host não conseguiu (sem permissão, não suportado, falha). Hosts antigos não respondem.
+    fn on_input_blocked(&self, on: bool, error: Option<String>);
     /// Arquivo enviado pelo host e salvo na pasta de downloads informada.
     fn on_file_received(&self, path: String);
     /// A sessão terminou (pelo host, pela rede ou por `close`). Último evento.
@@ -313,6 +316,7 @@ enum Cmd {
     Chat(String),
     Monitor(u32),
     Sas,
+    BlockInput(bool),
     Clipboard(String),
     File { id: u32, name: String, data: Vec<u8> },
 }
@@ -355,6 +359,7 @@ impl Session {
                     Cmd::Chat(t) => h.send_chat(&t).await,
                     Cmd::Monitor(i) => h.select_monitor(i).await,
                     Cmd::Sas => h.send_sas().await,
+                    Cmd::BlockInput(on) => h.set_block_input(on).await,
                     Cmd::Clipboard(t) => h.send_clipboard(&t).await,
                     Cmd::File { id, name, data } => h.send_file(id, &name, &data).await,
                 };
@@ -388,6 +393,7 @@ impl Session {
                     ControllerEvent::Audio { rate, channels, pcm } => listener.on_audio(rate, channels, pcm),
                     ControllerEvent::Clipboard(t) => listener.on_clipboard(t),
                     ControllerEvent::Chat(t) => listener.on_chat(t),
+                    ControllerEvent::InputBlocked { on, error } => listener.on_input_blocked(on, error),
                     ControllerEvent::FileReceived { path } => listener.on_file_received(path.to_string_lossy().into_owned()),
                     ControllerEvent::Disconnected => {
                         tracing::info!("sessão encerrada");
@@ -466,6 +472,12 @@ impl Session {
     /// Ctrl+Alt+Del no host (requer o serviço do Elo no Windows).
     pub fn send_sas(&self) {
         self.push(Cmd::Sas);
+    }
+
+    /// Bloqueia/desbloqueia o mouse e o teclado físicos do host. O estado real chega em
+    /// `SessionListener::on_input_blocked`.
+    pub fn set_block_input(&self, on: bool) {
+        self.push(Cmd::BlockInput(on));
     }
 
     /// Liga/desliga o som (local: com o som desligado `on_audio` deixa de ser chamado).

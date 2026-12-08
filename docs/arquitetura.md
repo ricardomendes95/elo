@@ -50,10 +50,10 @@ elo-client-core (sem default features) + elo-p2p ──► elo-android ──(Un
 - **`SendInputSink`** — injeção de mouse/teclado via **`SendInput`**: mouse absoluto (coordenadas relativas ao monitor capturado, convertidas para 0..65535 no
   desktop virtual, `MOUSEEVENTF_VIRTUALDESK`), botões, roda (`WHEEL_DELTA`), teclas por VK, caracteres Unicode (`InputEvent::Char`) e
   **`send_sas()`** (Ctrl+Alt+Del via `sas.dll`/`SendSAS(FALSE)`; só funciona com o serviço e a política
-  `SoftwareSASGeneration`). Implementa o trait `InputSink`.
+  `SoftwareSASGeneration`) e **`set_block_local()`** (bloqueia o mouse/teclado físicos com hooks `WH_KEYBOARD_LL`/`WH_MOUSE_LL` numa thread própria; só a entrada injetada passa). Implementa o trait `InputSink`.
 
 Os traits `Capture` (`width`, `height`, `frame`, `monitors`, `select_monitor`) e `InputSink`
-(`inject`, `set_area`, `send_sas`) são definidos em `client-core` e permitem que os laços de sessão
+(`inject`, `set_area`, `send_sas`, `set_block_local`) são definidos em `client-core` e permitem que os laços de sessão
 rodem contra o hardware real no Windows e contra **mocks** (`MockCapture`, `RecordingInput`) nos testes.
 
 ## Fluxo de uma sessão

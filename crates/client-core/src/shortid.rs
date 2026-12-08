@@ -63,6 +63,12 @@ pub fn windows_machine_guid() -> Option<String> {
 }
 
 fn client() -> Result<reqwest::Client> {
+    https_client(Duration::from_secs(10))
+}
+
+/// Cliente HTTPS do Elo com o tempo total `timeout` (também usado pelo
+/// atualizador, que baixa arquivos grandes).
+pub(crate) fn https_client(timeout: Duration) -> Result<reqwest::Client> {
     // TLS com raízes embutidas (webpki-roots) e o provedor ring: não depende do
     // verificador da plataforma, que no Android exigiria inicialização via JNI.
     let mut roots = rustls::RootCertStore::empty();
@@ -74,7 +80,8 @@ fn client() -> Result<reqwest::Client> {
         .with_no_client_auth();
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("elo/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("cliente HTTPS")

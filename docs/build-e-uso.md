@@ -117,3 +117,18 @@ cd android
 cargo run --release -p elo-client-core --example mock_host
 ```
 
+
+## Releases e atualização automática
+
+- Cada versão é publicada como release do GitHub (`ricardomendes95/elo`) com a tag
+  `vX.Y.Z` e os assets `elo-X.Y.Z-x64.exe`, `elo-X.Y.Z-x86.exe` (32 bits) e
+  `elo-android-X.Y.Z.apk`. O sufixo `-x64.exe`/`-x86.exe` é o que o app procura.
+- O Elo do Windows consulta `releases/latest` ao abrir e a cada 6 h
+  (`crates/client-core/src/update.rs`, `crates/gui/src/update.rs`). Havendo versão
+  mais nova, a tela inicial mostra "Nova versão disponível" com "Atualizar agora":
+  o exe é baixado para `%LOCALAPPDATA%\elo\update\`, o SHA-256 é conferido com o
+  `digest` que o GitHub publica para o asset, e uma cópia auxiliar
+  (`--apply-update <alvo> installed|portable`) troca o exe e reabre o Elo. Instalado
+  em Arquivos de Programas, a troca roda `--install-app` elevado (UAC).
+- Máquinas sem OpenGL 2.0+ abrem pela cópia com Mesa (`crates/gui/src/mesa.rs`); o
+  atualizador substitui o exe original (`ELO_ORIGINAL_EXE`), não a cópia.

@@ -49,8 +49,8 @@ Ver [p2p.md](p2p.md): `ALPN`, `PING_ALPN`, `Duplex`, `Node` (`bind_node`, `bind_
 `lib.rs` — traits e mocks
 - `trait Capture { width(); height(); async frame() -> Result<Vec<u8>>; monitors() -> Vec<MonitorInfo>; async select_monitor(u32) -> Result<()> }`
   (quadro BGRA, `width*height*4`; `monitors`/`select_monitor` têm implementação padrão: vazio / erro)
-- `trait InputSink { inject(InputEvent) -> Result<()>; set_area(x, y, w, h); send_sas() -> Result<()> }`
-  (`set_area` = retângulo do monitor capturado no desktop virtual; `send_sas` falha por padrão)
+- `trait InputSink { inject(InputEvent) -> Result<()>; set_area(x, y, w, h); send_sas() -> Result<()>; set_block_local(bool) -> Result<()> }`
+  (`set_area` = retângulo do monitor capturado no desktop virtual; `send_sas` e `set_block_local` falham por padrão)
 - `struct MockCapture` (padrão sintético) e `struct RecordingInput` (grava eventos) — usados nos testes.
 
 `codec.rs` (tiles)
@@ -122,11 +122,11 @@ Ver [p2p.md](p2p.md): `ALPN`, `PING_ALPN`, `Duplex`, `Node` (`bind_node`, `bind_
   controller anuncia `Caps { h264: true, audio: true }` e **não** decodifica/toca/aplica: entrega `FrameH264`, `Audio`
   e `Clipboard` crus (app Android) e não inicia o `ClipboardBridge`.
 - `struct ControllerConfig { relay, target_id, keypair, password, download_dir }`, `DirectControllerConfig { host, keypair, password, download_dir }`
-- `enum ControllerEvent { Frame{width,height,bgra}, ScreenChanged{width,height}, Monitors(Vec<MonitorInfo>), Chat(String), FileReceived{path}, FrameH264{width,height,key,data}, Audio{rate,channels,pcm}, Clipboard(String), Disconnected }`
+- `enum ControllerEvent { Frame{width,height,bgra}, ScreenChanged{width,height}, Monitors(Vec<MonitorInfo>), Chat(String), FileReceived{path}, FrameH264{width,height,key,data}, Audio{rate,channels,pcm}, Clipboard(String), InputBlocked{on,error}, Disconnected }`
   — `FrameH264`/`Audio`/`Clipboard` só com `raw_media` (`Audio` não chega com o som desligado).
 - `struct ControllerHandle { screen, permissions, peer_fingerprint, … }`
   - `send_input(InputEvent)`, `send_chat(&str)`, `send_pointer(x, y)`, `select_monitor(index)`, `send_sas()`,
-    `send_file(id, name, &[u8])`, `set_audio(bool)`/`audio()` (silenciar localmente), `send_clipboard(&str)` (≤ 1 MiB),
+    `set_block_input(bool)` (bloquear mouse/teclado do host; resposta em `InputBlocked`), `send_file(id, name, &[u8])`, `set_audio(bool)`/`audio()` (silenciar localmente), `send_clipboard(&str)` (≤ 1 MiB),
     `close()` — encerra a sessão (fecha o envio; o stream de eventos termina com `Disconnected`). Soltar **todas** as
     cópias do handle também encerra a sessão.
 - `run_controller(cfg)` — via relay (sem opções); `run_controller_direct(cfg)` / `run_controller_direct_opts(cfg, opts)` —
@@ -136,7 +136,7 @@ Ver [p2p.md](p2p.md): `ALPN`, `PING_ALPN`, `Duplex`, `Node` (`bind_node`, `bind_
 
 `platform.rs` (`#[cfg(windows)]`)
 - `struct DxgiCapture` → `new() -> Result<Self>`; implementa `Capture` (inclui `monitors`/`select_monitor`).
-- `struct SendInputSink` → `new(width, height)`; implementa `InputSink` (inclui `Char` e `send_sas`).
+- `struct SendInputSink` → `new(width, height)`; implementa `InputSink` (inclui `Char`, `send_sas` e `set_block_local`: hooks `WH_KEYBOARD_LL`/`WH_MOUSE_LL` numa thread própria que descartam a entrada sem a flag de injetada).
 - `fn ensure_input_desktop() -> bool` — anexa a thread ao desktop de entrada atual.
 
 ## `elo-client` (CLI)

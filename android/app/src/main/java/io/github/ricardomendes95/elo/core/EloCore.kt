@@ -222,6 +222,28 @@ class ActiveSession internal constructor(
     /** Avisos pontuais: arquivo recebido, texto copiado no host… */
     val notices: SharedFlow<Notice> = _notices.asSharedFlow()
 
+    private val _inputBlocked = MutableStateFlow(false)
+    /** Último estado de bloqueio de entrada informado pelo host (começa desligado a cada sessão). */
+    val inputBlocked: StateFlow<Boolean> = _inputBlocked.asStateFlow()
+
+    private val _blockPending = MutableStateFlow(false)
+    /** Há um pedido de bloqueio/desbloqueio aguardando a resposta do host. */
+    val blockPending: StateFlow<Boolean> = _blockPending.asStateFlow()
+
+    /** Pede ao host para bloquear/desbloquear o mouse e o teclado físicos; a resposta chega em [inputBlocked]. */
+    fun requestBlockInput(on: Boolean) {
+        _blockPending.value = true
+        session.setBlockInput(on)
+    }
+
+    /** O host não respondeu a tempo (provavelmente uma versão antiga do Elo). */
+    fun blockInputTimedOut() {
+        if (_blockPending.value) {
+            _blockPending.value = false
+            _notices.tryEmit(Notice.BlockNoReply)
+        }
+    }
+
     @Volatile var audioSink: ((rate: Int, channels: Int, pcm: ByteArray) -> Unit)? = null
     @Volatile var clipboardSink: ((String) -> Unit)? = null
 
@@ -239,6 +261,8 @@ class ActiveSession internal constructor(
     sealed interface Notice {
         data class FileReceived(val path: String) : Notice
         data object ClipboardFromHost : Notice
+        data object BlockNoReply : Notice
+        data class BlockError(val message: String) : Notice
     }
 
     data class ChatLine(val mine: Boolean, val text: String)
@@ -315,6 +339,13 @@ class ActiveSession internal constructor(
         override fun onChat(text: String) {
             val o = owner ?: return
             o._chat.value = o._chat.value + ChatLine(mine = false, text = text)
+        }
+
+        override fun onInputBlocked(on: Boolean, error: String?) {
+            val o = owner ?: return
+            o._blockPending.value = false
+            o._inputBlocked.value = on
+            if (error != null) o._notices.tryEmit(Notice.BlockError(error))
         }
 
         override fun onFileReceived(path: String) {

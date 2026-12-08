@@ -165,6 +165,14 @@ fun SessionScreen(active: ActiveSession, onExit: () -> Unit) {
     var sendingFile by remember { mutableStateOf(false) }
     var sendingClip by remember { mutableStateOf(false) }
     var actionsMenu by remember { mutableStateOf(false) }
+    val inputBlocked by active.inputBlocked.collectAsState()
+    val blockPending by active.blockPending.collectAsState()
+    LaunchedEffect(blockPending) {
+        if (blockPending) {
+            kotlinx.coroutines.delay(4000)
+            active.blockInputTimedOut()
+        }
+    }
     var seenChat by remember { mutableIntStateOf(0) }
     var fps by remember { mutableIntStateOf(0) }
     var mods by remember { mutableStateOf<Map<Int, Boolean>>(emptyMap()) }
@@ -209,8 +217,11 @@ fun SessionScreen(active: ActiveSession, onExit: () -> Unit) {
             val msg = when (n) {
                 is ActiveSession.Notice.FileReceived -> "Arquivo recebido: ${n.path.substringAfterLast('/')}"
                 ActiveSession.Notice.ClipboardFromHost -> "Copiado para a área de transferência."
+                ActiveSession.Notice.BlockNoReply -> "O PC remoto não respondeu; ele pode estar com uma versão antiga do Elo."
+                is ActiveSession.Notice.BlockError -> "Não foi possível alterar o bloqueio de entrada: ${n.message}"
             }
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            val long = n is ActiveSession.Notice.BlockNoReply || n is ActiveSession.Notice.BlockError
+            Toast.makeText(context, msg, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
         }
     }
     LaunchedEffect(Unit) {
@@ -523,6 +534,34 @@ fun SessionScreen(active: ActiveSession, onExit: () -> Unit) {
                                     } catch (e: Exception) {
                                         android.util.Log.w("Elo", "Falha ao enviar Ctrl+Alt+Del", e)
                                         Toast.makeText(context, "Não foi possível enviar Ctrl+Alt+Del.", Toast.LENGTH_LONG).show()
+                                    }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            when {
+                                                blockPending -> "Aguardando…"
+                                                inputBlocked -> "Desbloquear entrada"
+                                                else -> "Bloquear entrada"
+                                            },
+                                        )
+                                        Text(
+                                            "Impede que quem está no PC use mouse e teclado. Ctrl+Alt+Del no PC continua funcionando.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                },
+                                enabled = canControl && !blockPending,
+                                onClick = {
+                                    actionsMenu = false
+                                    try {
+                                        active.requestBlockInput(!inputBlocked)
+                                    } catch (e: Exception) {
+                                        android.util.Log.w("Elo", "Falha ao pedir bloqueio de entrada", e)
+                                        Toast.makeText(context, "Não foi possível alterar o bloqueio de entrada.", Toast.LENGTH_LONG).show()
                                     }
                                 },
                             )
