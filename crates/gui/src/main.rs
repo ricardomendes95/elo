@@ -948,6 +948,57 @@ impl App {
             });
         }
         self.spawn_presence();
+        self.spawn_mode_watch();
+    }
+
+    /// O serviço e a GUI hospedando sem serviço usam a MESMA identidade P2P
+    /// (`seed_service_dir` copia o `node.key`). Se os dois ficam online juntos,
+    /// o relay derruba um deles ("Another endpoint connected with the same
+    /// endpoint id") e o PC fica inalcançável pela internet. Acontece quando o
+    /// serviço é instalado (ou removido) com esta GUI aberta, por exemplo pelo
+    /// botão Instalar rodando de Downloads. Ao detectar a troca, reabre o Elo
+    /// para ele escolher o modo certo.
+    fn spawn_mode_watch(&self) {
+        let service_mode = self.service_mode;
+        let main_hwnd = self.main_hwnd.clone();
+        let tray_hwnd = self.tray.as_ref().map_or(0, |t| t.hwnd());
+        // Só age depois de 3 leituras seguidas (15 s): a reinstalação (ex.: na
+        // atualização) remove e recria o serviço em poucos segundos.
+        let mut mismatches = 0;
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            #[cfg(windows)]
+            let installed = service::is_installed();
+            #[cfg(not(windows))]
+            let installed = false;
+            if installed == service_mode {
+                mismatches = 0;
+                continue;
+            }
+            mismatches += 1;
+            if mismatches < 3 {
+                continue;
+            }
+            let hidden = !tray::main_window_visible(main_hwnd.load(Ordering::SeqCst));
+            let mut args = vec!["--restarted"];
+            if hidden {
+                args.push("--tray");
+            }
+            let spawned = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(&args).spawn());
+            match spawned {
+                Ok(_) => {
+                    tracing::warn!(servico = installed, "serviço do Elo {}; reabrindo no modo certo", if installed { "instalado" } else { "removido" });
+                    if !tray::post_quit(tray_hwnd) {
+                        std::process::exit(0);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "não foi possível reabrir o Elo após a troca do serviço");
+                    return;
+                }
+            }
+        });
     }
 
     /// Watchdog da GUI hospedando sem serviço: após suspensão/troca de rede,
