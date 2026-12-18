@@ -72,6 +72,14 @@ Definido em `crates/protocol/src/session.rs`. Helpers `encode_msg`/`decode_msg`.
 | 26 | `Audio { rate: u32, channels: u16, pcm: Vec<u8> }` | host → controller | v2 |
 | 27 | `BlockInput { on: bool }` | controller → host | v2 (acrescentada) |
 | 28 | `InputBlocked { on: bool, error: Option<String> }` | host → controller | v2 (acrescentada) |
+| 29 | `ClipboardFiles { ids: Vec<u32> }` | ambas | v2 (acrescentada) |
+| 30 | `SupportRequest { pubkey: String }` | controller → host | v2 (acrescentada) |
+| 31 | `SupportReply { ok: bool, user: String, error: Option<String> }` | host → controller | v2 (acrescentada) |
+| 32 | `SupportStop` | controller → host | v2 (acrescentada) |
+| 33 | `TunnelOpen { id: u32 }` | controller → host | v2 (acrescentada) |
+| 34 | `TunnelOpened { id: u32, error: Option<String> }` | host → controller | v2 (acrescentada) |
+| 35 | `TunnelData { id: u32, data: Vec<u8> }` | ambas | v2 (acrescentada) |
+| 36 | `TunnelClose { id: u32 }` | ambas | v2 (acrescentada) |
 
 Semântica:
 
@@ -100,6 +108,21 @@ Semântica:
 - `InputBlocked { on, error }`: resposta do host a cada `BlockInput`. `on` é o estado **real** após o pedido
   (em falha continua o estado anterior, normalmente `false`). `error` é `None` em sucesso; senão traz o texto do
   motivo (ex.: `"sem permissão de controle"`, `"não suportado neste sistema"`, ou a falha do Windows).
+- `ClipboardFiles { ids }`: "os arquivos destes ids (já enviados por `FileOffer`/`FileChunk`/`FileDone` nesta
+  sessão) foram copiados na área de transferência de quem enviou". O receptor move os arquivos recebidos para uma
+  pasta própria (mantendo o nome original) e os coloca na sua área de transferência como lista de arquivos. Só vale
+  com `permissions.file_transfer && permissions.clipboard`. Ids desconhecidos são ignorados.
+- `SupportRequest { pubkey }`: o controller pede acesso de suporte por SSH. `pubkey` é uma linha OpenSSH
+  (`ssh-ed25519 …`, `ssh-rsa …` ou `ecdsa-sha2-…`), sem quebras de linha, com menos de 16 KiB. O host decide pela
+  política (desativado / perguntar ao usuário, 60 s / permitir), prepara o `sshd` (só Windows, exige o serviço do
+  Elo) e **sempre responde** com `SupportReply { ok, user, error }`; `user` é o usuário do console (a conta SSH).
+  A resposta pode levar minutos (instalação do OpenSSH): o controller espera até 180 s.
+- `SupportStop`: encerra o acesso. O host fecha os túneis, remove a chave que ele mesmo acrescentou (marcada com o
+  comentário `elo-suporte-<id>`) e devolve o `sshd` ao estado anterior. A mesma limpeza roda ao fim da sessão.
+- `TunnelOpen { id }`: abre uma conexão TCP do host para o sshd local (**sempre** 127.0.0.1:22; a porta não vem do
+  controller). Só vale com o suporte ativo; máximo de 8 túneis simultâneos. Respondida com `TunnelOpened { id, error }`
+  (`error = None` em sucesso). Depois disso, os bytes seguem nos dois sentidos em `TunnelData { id, data }` (pedaços
+  de até 32 KiB) e o fim por `TunnelClose { id }`, enviado por qualquer lado. Ids são escolhidos pelo controller.
 - `Caps`: o que o controller suporta (H.264 e reprodução de áudio).
 - `FrameH264`: um frame H.264 em Annex-B (ver seção 3). `width`/`height` são os do
   host (podem ser ímpares); o fluxo H.264 em si carrega o tamanho **par**.
@@ -222,7 +245,9 @@ Regras de bytes:
 - `SessionMsg`: `0=AuthRequired, 1=AuthSubmit, 2=AuthOk, 3=AuthFailed, 4=Permissions, 5=ScreenInfo, 6=Frame,
   7=Input, 8=Chat, 9=FileOffer, 10=FileAccept, 11=FileChunk, 12=FileDone, 13=FileCancel, 14=Ping, 15=Pong,
   16=TwoFaRequired, 17=TwoFaSubmit, 18=Hello, 19=Pointer, 20=Clipboard, 21=Monitors, 22=SelectMonitor,
-  23=SendSas, 24=Caps, 25=FrameH264, 26=Audio, 27=BlockInput, 28=InputBlocked`.
+  23=SendSas, 24=Caps, 25=FrameH264, 26=Audio, 27=BlockInput, 28=InputBlocked,
+  29=ClipboardFiles, 30=SupportRequest, 31=SupportReply, 32=SupportStop, 33=TunnelOpen, 34=TunnelOpened,
+  35=TunnelData, 36=TunnelClose`.
 - `InputEvent`: `0=MouseMove, 1=MouseButton, 2=Scroll, 3=Key, 4=Char`.
 - `MouseButton`: `0=Left, 1=Right, 2=Middle`.
 
@@ -239,6 +264,9 @@ Regras de bytes:
 | `TwoFaSubmit { code: "123456" }` | `11 00 00 00` `06 00 00 00 00 00 00 00` `31 32 33 34 35 36` |
 | `Audio { rate: 24000, channels: 1, pcm: [1,2] }` | `1a 00 00 00` `c0 5d 00 00` `01 00` `02 00 00 00 00 00 00 00` `01 02` |
 | `FrameH264 { 2, 2, key: true, data: [0,0,0,1] }` | `19 00 00 00` `02 00 00 00` `02 00 00 00` `01` `04 00 00 00 00 00 00 00` `00 00 00 01` |
+| `TunnelOpen { id: 7 }` | `21 00 00 00` `07 00 00 00` |
+| `TunnelData { id: 7, data: [9,8] }` | `23 00 00 00` `07 00 00 00` `02 00 00 00 00 00 00 00` `09 08` |
+| `ClipboardFiles { ids: [1] }` | `1d 00 00 00` `01 00 00 00 00 00 00 00` `01 00 00 00` |
 | `Permissions(FULL)` | `04 00 00 00` `01 01 01 01` |
 | `Input(Key { code: 0x41, down: true })` | `07 00 00 00` `03 00 00 00` `41 00` `01` |
 | `Input(Char { code: 0xE7 })` (ç) | `07 00 00 00` `04 00 00 00` `e7 00 00 00` |

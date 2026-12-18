@@ -15,8 +15,8 @@ android {
         applicationId = "io.github.ricardomendes95.elo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.3.9"
+        versionCode = 11
+        versionName = "0.3.11"
         ndk { abiFilters += eloAbis }
     }
 

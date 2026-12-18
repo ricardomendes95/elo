@@ -287,10 +287,12 @@ fn secao_4(ui: &mut egui::Ui, pal: &Palette) {
         item(
             ui,
             pal,
-            "Arquivos (nos dois sentidos): arraste um arquivo para a tela remota para \
-             enviá-lo; quem está no host também pode enviar arquivos para você pelo \
-             botão Enviar arquivo. Os arquivos recebidos vão para a pasta Downloads \
-             (ou, com o serviço, para C:\\ProgramData\\elo\\recebidos).",
+            "Arquivos (nos dois sentidos): arraste um arquivo para a tela remota ou use o \
+             botão Enviar arquivo… da barra; quem está no host também pode enviar \
+             arquivos para você pelo botão Enviar arquivo. Arquivos copiados com Ctrl+C \
+             de um lado podem ser colados com Ctrl+V do outro. Os arquivos recebidos \
+             vão para a pasta Downloads de quem está logado (com o serviço, a do \
+             usuário do console).",
         );
         item(
             ui,

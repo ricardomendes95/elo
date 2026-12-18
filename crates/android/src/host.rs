@@ -259,6 +259,11 @@ async fn host_loop(
             prefer_h264: false,
             show_pointer: false,
             link_out: None,
+            clip_dir: download_dir.join(".elo-colar"),
+            support_policy: elo_client_core::support::SupportPolicy::Disabled,
+            support_approver: None,
+            support_target: "127.0.0.1:22".to_string(),
+            support_skip_provision: false,
         };
         let sh = shared.clone();
         let factory = move || -> Result<(AndroidCapture, ListenerInput)> {

@@ -77,3 +77,27 @@ Mais detalhes em [`docs/build-e-uso.md`](docs/build-e-uso.md).
 
 Software original para suporte remoto legítimo e acesso às suas próprias máquinas. Não é modificação, patch nem burla de
 licença de nenhum produto de terceiros.
+
+## Download
+
+Os executáveis do Windows (`elo-X.Y.Z-x64.exe` e `elo-X.Y.Z-x86.exe`) ficam em
+[Releases](https://github.com/ricardomendes95/elo/releases). Eles são gerados pelo GitHub Actions a partir deste
+código ([`.github/workflows/release.yml`](.github/workflows/release.yml)) e assinados conforme a política abaixo.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [members of this repository](https://github.com/ricardomendes95/elo/graphs/contributors)
+  ([Ricardo Mendes](https://github.com/ricardomendes95)). Changes from anyone else (pull requests) are reviewed by a
+  committer before being merged.
+- **Approvers:** [Ricardo Mendes](https://github.com/ricardomendes95) (repository owner). Every signing request is
+  approved manually.
+- Only binaries built by GitHub Actions from this repository's source code are signed.
+- **Privacy:** see [PRIVACY.md](PRIVACY.md). This program will not transfer any information to other networked systems
+  unless specifically requested by the user or the person installing or operating it, except for the optional services
+  listed in the privacy policy (short-ID directory and update check), which can be turned off in Settings.
+
+## Licença
+
+[MIT](LICENSE). Componentes de terceiros embutidos: Mesa (MIT, ver `crates/gui/assets/mesa/LEIAME.md`).

@@ -39,6 +39,7 @@ pub fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
 pub mod platform;
 pub mod rendezvous;
 pub mod shortid;
+pub mod support;
 pub mod totp;
 pub mod transfer;
 pub mod update;

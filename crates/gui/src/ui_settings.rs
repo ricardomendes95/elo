@@ -307,7 +307,15 @@ fn security(app: &mut App, ui: &mut egui::Ui) {
             "A pessoa conectada ouve o áudio daqui.", &mut app.draft.allow_audio);
         ui.separator();
         toggle_row(ui, &pal, "Receber arquivos",
-            "Arquivos arrastados para a sessão vão para a sua pasta Downloads (com o serviço instalado: C:\\ProgramData\\elo\\recebidos).", &mut app.draft.allow_files);
+            "Arquivos enviados para este computador (arrastados, escolhidos ou colados com Ctrl+V) vão para a pasta Downloads de quem está logado.", &mut app.draft.allow_files);
+        ui.separator();
+        setting_row(ui, &pal, "Acesso de suporte por SSH",
+            "Deixa quem controla este computador abrir um terminal SSH (ex.: Claude Code). Liga o servidor OpenSSH do Windows e autoriza uma chave só durante a sessão. Precisa do serviço do Elo instalado.",
+            330.0, |ui| {
+            ui.selectable_value(&mut app.draft.support_policy, "allow".to_string(), "Permitir sem perguntar");
+            ui.selectable_value(&mut app.draft.support_policy, "ask".to_string(), "Perguntar");
+            ui.selectable_value(&mut app.draft.support_policy, "off".to_string(), "Desativado");
+        });
         #[cfg(windows)]
         {
             ui.separator();
@@ -344,6 +352,25 @@ fn connection(app: &mut App, ui: &mut egui::Ui) {
         setting_row(ui, &pal, "Servidor", "", 270.0, |ui| {
             ui.add(egui::TextEdit::singleline(&mut app.draft.directory).desired_width(260.0).hint_text("https://... ou meu-vps.com:9000"));
         });
+    });
+    settings_group(ui, &pal, "Privacidade", |ui| {
+        toggle_row(
+            ui,
+            &pal,
+            "Usar o servidor de ID curto",
+            "Registra este computador e resolve IDs de 9 dígitos no servidor. Desligado, só funcionam o endereço Elo completo e a rede local.",
+            &mut app.draft.use_directory,
+        );
+        ui.separator();
+        toggle_row(
+            ui,
+            &pal,
+            "Procurar atualizações automaticamente",
+            "Consulta o GitHub (que vê o seu IP) ao abrir o Elo e a cada 6 horas.",
+            &mut app.draft.check_updates,
+        );
+        ui.add_space(6.0);
+        ui.hyperlink_to("Política de privacidade completa", "https://github.com/ricardomendes95/elo/blob/main/PRIVACY.md");
     });
     settings_group(ui, &pal, "Rede local", |ui| {
         ui.label(egui::RichText::new(format!("Aceita conexões diretas na porta TCP {DIRECT_PORT} ({}:{DIRECT_PORT}).", app.my_lan)).color(pal.muted));

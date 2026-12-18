@@ -22,6 +22,7 @@ máquina, com áudio, área de transferência, chat e transferência de arquivos
 | [seguranca.md](seguranca.md) | Modelo de segurança: Noise, pinagem, decisão de acesso, 2FA, limite de tentativas, limitações |
 | [referencia-funcoes.md](referencia-funcoes.md) | Referência de módulos e funções públicas por crate |
 | [build-e-uso.md](build-e-uso.md) | Como compilar (Linux/Windows), rodar e testar |
+| [assinatura-de-codigo.md](assinatura-de-codigo.md) | Assinatura do `elo.exe` pela SignPath Foundation: o que está pronto, o que o dono faz, como lançar versão assinada |
 | [interface.md](interface.md) | A interface gráfica (barra lateral, Início, Favoritos, Configurações, modais, sessão), tema e logo |
 | [regras-e-decisoes.md](regras-e-decisoes.md) | Regras do projeto e decisões de design (e por quê) |
 | [roadmap.md](roadmap.md) | O que está pronto e o que falta |

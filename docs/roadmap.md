@@ -50,8 +50,33 @@ Nada abaixo foi exercitado numa máquina Windows real com tela neste desenvolvim
 - [ ] **GUI completa** em execução (captura DXGI, `SendInput`, multi-monitor, sobreposição do ponteiro).
 - [ ] Qualidade/latência do H.264 em tela real e a troca de monitor/resolução ao vivo.
 
+## Bugs conhecidos
+
+- [x] **Arquivo do controlador para o host não chega** (relatado em 18/12/2026, em uso real) — **corrigido na 0.3.11**: no
+      modo serviço os arquivos iam para `C:\ProgramData\elo\recebidos`, que o usuário nunca via; agora vão para a pasta
+      Downloads do usuário logado no console, com aviso na tela. Também há colar arquivos (Ctrl+C / Ctrl+V) nos dois
+      sentidos, o botão **Enviar arquivo…** na sessão e nomes que não sobrescrevem. Falta confirmar em um Windows real.
+      Relato original: com a sessão aberta no
+      computador do cliente, copiar ou recortar um arquivo no computador local e colar do lado do cliente não faz nada;
+      só o texto da área de transferência é sincronizado. Hipóteses a verificar: a sincronização da área de transferência só
+      trata texto (não lê `CF_HDROP` nem transforma a lista de arquivos em `FileOffer`); e conferir se arrastar e soltar e o
+      envio pelo botão (`FileOffer`/`FileAccept`/`FileChunk`) também falham nesse sentido, num host Windows real, porque o
+      item "transferência nos dois sentidos" acima só foi verificado em teste. Pronto quando: copiar/colar e arrastar e
+      soltar um arquivo do controlador entregam o arquivo no host (na pasta da janela de destino, ou em `Downloads` com aviso),
+      e o recortar não apaga a origem se a transferência falhar.
+
 ## Próximos passos
 
+- [x] **Abrir acesso SSH para suporte pelo Claude** — implementado na 0.3.11 (botão **Suporte (SSH)** no menu Mais da
+      sessão, aprovação no host, túnel pela sessão cifrada, `suporte.json` para o Claude Code no WSL); **não verificado
+      em execução** num Windows real. Plano original: botão na sessão (lado do controlador) que pede ao host para liberar
+      um acesso SSH temporário, para o Claude Code rodar buscas e correções no computador do cliente. Ideia: túnel TCP pela
+      própria sessão Elo já cifrada (mensagens novas no protocolo, algo como `TunnelOpen`/`TunnelData`/`TunnelClose`) até
+      um `sshd` local do host, exposto no controlador em `127.0.0.1:<porta>`, assim não depende de estar na mesma rede nem de
+      abrir porta no firewall. Regras: o cliente aprova na tela (como a aprovação de sessão); acesso só por chave de suporte
+      (sem senha); fecha sozinho ao fim da sessão; fica registrado nos logs. Se o host não tiver `sshd` (Windows reduzido sem
+      o recurso OpenSSH), instalar o pacote Win32-OpenSSH com UAC. Referência do que já foi feito à mão: o script
+      `ativar-ssh.bat` usado no HP G42 do cliente em 18/12/2026.
 - [ ] **Verificação em runtime** num Windows real de todos os itens acima.
 - [ ] **VP9/AV1** ou **codificação por hardware** (NVENC/Media Foundation) em vez do OpenH264 por software.
 - [ ] **Navegador de arquivos** (UI para listar/baixar do host; hoje só há envio de arquivos avulsos nos dois sentidos, sem navegação).

@@ -21,11 +21,12 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::audio::AudioPlayer;
-use crate::clipboard::ClipboardBridge;
+use crate::clipboard::{ClipOut, ClipProgress, ClipboardBridge};
 use crate::codec::Decoder;
 use crate::codec_h264::H264Decoder;
 use crate::rendezvous::{auth_proof, connect_controller};
-use crate::transfer::{chunks, IncomingFile};
+use crate::support::CtlSupport;
+use crate::transfer::{chunks, reset_clip_dir, stage_clip_files, IncomingSet};
 
 /// Returned (as the error text) when the host asks for a 2FA code and none was
 /// given: the UI should ask the user for the code and reconnect with it.
@@ -61,6 +62,10 @@ pub struct ConnectOptions {
     /// here. Used by the Android app (MediaCodec, AudioTrack, ClipboardManager).
     /// When set, `Caps` announces `h264: true` and `audio: true`.
     pub raw_media: bool,
+    /// Pasta onde os arquivos colados pela área de transferência ficam até o
+    /// Ctrl+V (o conteúdo antigo é apagado a cada sessão). Padrão:
+    /// `download_dir/.elo-colar`.
+    pub clip_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +89,17 @@ pub enum ControllerEvent {
     /// The host's real input-block state after [`ControllerHandle::set_block_input`];
     /// `error` is set when it could not be applied.
     InputBlocked { on: bool, error: Option<String> },
+    /// Começou a enviar arquivos copiados localmente (Ctrl+C) ao host.
+    ClipboardFilesSending { count: usize, bytes: u64 },
+    /// Terminou de enviar `count` arquivos copiados.
+    ClipboardFilesSent { count: usize },
+    /// `count` arquivos do host foram colocados na área de transferência local.
+    ClipboardFilesReceived { count: usize },
+    /// Aviso para a UI (pasta ignorada, limite excedido, falha de envio…).
+    Notice(String),
+    /// Estado do acesso de suporte (SSH por túnel): `user` é a conta no host,
+    /// `port` a porta local do túnel (0 se ainda não há listener).
+    SupportState { active: bool, user: String, port: u16, error: Option<String> },
     Disconnected,
 }
 
@@ -96,6 +112,7 @@ pub struct ControllerHandle {
     outbound: mpsc::Sender<Vec<u8>>,
     audio_on: Arc<AtomicBool>,
     close: Arc<tokio::sync::watch::Sender<bool>>,
+    support: Arc<CtlSupport>,
 }
 
 impl ControllerHandle {
@@ -147,6 +164,30 @@ impl ControllerHandle {
             bail!("texto grande demais para a área de transferência (máx. 1 MiB)");
         }
         self.send(SessionMsg::Clipboard(text.to_string())).await
+    }
+
+    /// Pede ao host acesso de suporte por SSH com a chave pública OpenSSH `pubkey`
+    /// (uma linha). Espera até 180 s (a instalação do OpenSSH pode demorar).
+    /// Devolve o usuário do host para o login SSH.
+    pub async fn support_request(&self, pubkey: &str) -> Result<String> {
+        self.support.request(pubkey).await
+    }
+
+    /// Abre um listener local (só loopback; porta 0 = qualquer) e tunela cada
+    /// conexão aceita até o sshd do host. Exige `support_request` bem-sucedido.
+    /// Devolve o endereço real. Para em `support_stop` ou no fim da sessão.
+    pub async fn support_listen(&self, bind: std::net::SocketAddr) -> Result<std::net::SocketAddr> {
+        self.support.listen(bind).await
+    }
+
+    /// Encerra o acesso de suporte (o host remove a chave e fecha os túneis).
+    pub async fn support_stop(&self) {
+        self.support.stop().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outbound_for_test(&self) -> mpsc::Sender<Vec<u8>> {
+        self.outbound.clone()
     }
 
     /// End the session: closes the connection; the event stream then yields
@@ -324,17 +365,46 @@ where
         }
     });
 
-    // Clipboard (text) both ways, when the host allows it.
-    let (clip_tx, mut clip_rx) = mpsc::channel::<String>(8);
-    let clipboard = if permissions.clipboard && !raw { ClipboardBridge::start(clip_tx) } else { None };
+    // Clipboard (text and files) both ways, when the host allows it.
+    let files_ok = permissions.file_transfer && permissions.clipboard && !raw;
+    let clip_dir = opts.clip_dir.clone().unwrap_or_else(|| download_dir.join(".elo-colar"));
+    if files_ok {
+        reset_clip_dir(&clip_dir).await;
+    }
+    let (clip_tx, mut clip_rx) = mpsc::channel::<ClipOut>(8);
+    let clipboard = if permissions.clipboard && !raw { ClipboardBridge::start(clip_tx, files_ok) } else { None };
     let clip_out = out_tx.clone();
+    let clip_ev = ev_tx.clone();
     tokio::spawn(async move {
-        while let Some(t) = clip_rx.recv().await {
-            if clip_out.send(encode_msg(&SessionMsg::Clipboard(t))).await.is_err() {
-                break;
+        while let Some(c) = clip_rx.recv().await {
+            match c {
+                ClipOut::Text(t) => {
+                    if clip_out.send(encode_msg(&SessionMsg::Clipboard(t))).await.is_err() {
+                        break;
+                    }
+                }
+                ClipOut::Files(paths) if files_ok => {
+                    // Os eventos saem na ordem; o canal de eventos tem folga, então
+                    // `try_send` basta (aviso perdido não afeta a sessão).
+                    crate::clipboard::send_files(&clip_out, paths, &mut |p| {
+                        let e = match p {
+                            ClipProgress::Sending { count, bytes } => ControllerEvent::ClipboardFilesSending { count, bytes },
+                            ClipProgress::Sent { count } => ControllerEvent::ClipboardFilesSent { count },
+                            ClipProgress::Notice(n) => ControllerEvent::Notice(n),
+                        };
+                        let _ = clip_ev.try_send(e);
+                    })
+                    .await;
+                }
+                ClipOut::Files(_) => {}
+                ClipOut::Notice(n) => {
+                    let _ = clip_ev.try_send(ControllerEvent::Notice(n));
+                }
             }
         }
     });
+    let support = CtlSupport::new(out_tx.clone(), ev_tx.clone());
+    let support_r = support.clone();
 
     // Reader: decode frames and dispatch events.
     let audio_flag = audio_on.clone();
@@ -346,7 +416,7 @@ where
         let mut h264: Option<H264Decoder> = None;
         let mut player: Option<AudioPlayer> = None;
         let mut player_failed = false;
-        let mut incoming: Option<IncomingFile> = None;
+        let mut incoming = IncomingSet::new();
         loop {
             let received = tokio::select! {
                 r = rx.recv() => r,
@@ -355,6 +425,7 @@ where
             let bytes = match received {
                 Ok(b) => b,
                 Err(_) => {
+                    support_r.shutdown();
                     let _ = ev_tx.send(ControllerEvent::Disconnected).await;
                     break;
                 }
@@ -447,37 +518,46 @@ where
                     let _ = ev_tx.send(ControllerEvent::Chat(text)).await;
                 }
                 SessionMsg::FileOffer { id, name, size } => {
-                    let safe = std::path::Path::new(&name)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "download.bin".into());
-                    incoming = Some(IncomingFile::new(id, safe, size));
+                    if let Err(e) = incoming.offer(id, &name, size) {
+                        warn!(error = %e, "file offer refused");
+                    }
                 }
                 SessionMsg::FileChunk { id, offset, data } => {
-                    if let Some(f) = &mut incoming {
-                        if f.id == id && f.push(offset, &data).is_err() {
-                            incoming = None;
-                        }
+                    if let Err(e) = incoming.chunk(id, offset, &data) {
+                        warn!(error = %e, "bad file chunk");
                     }
                 }
-                SessionMsg::FileDone { .. } => {
-                    if let Some(f) = incoming.take() {
-                        let name = f.name.clone();
-                        if let Ok(data) = f.finish() {
-                            let path = download_dir.join(&name);
-                            if tokio::fs::write(&path, &data).await.is_ok() {
-                                let _ = ev_tx.send(ControllerEvent::FileReceived { path }).await;
+                SessionMsg::FileCancel { id, .. } => incoming.cancel(id),
+                SessionMsg::FileDone { id } => match incoming.finish(id, &download_dir).await {
+                    Some(Ok(path)) => {
+                        let _ = ev_tx.send(ControllerEvent::FileReceived { path }).await;
+                    }
+                    Some(Err(e)) => warn!(error = %e, "receiving file failed"),
+                    None => {}
+                },
+                SessionMsg::ClipboardFiles { ids } => {
+                    if files_ok {
+                        let staged = stage_clip_files(&mut incoming, &ids, &clip_dir).await;
+                        if !staged.is_empty() {
+                            let count = staged.len();
+                            if let Some(c) = &clipboard {
+                                c.set_files(staged);
                             }
+                            let _ = ev_tx.send(ControllerEvent::ClipboardFilesReceived { count }).await;
                         }
                     }
                 }
+                m @ (SessionMsg::SupportReply { .. }
+                | SessionMsg::TunnelOpened { .. }
+                | SessionMsg::TunnelData { .. }
+                | SessionMsg::TunnelClose { .. }) => support_r.on_msg(m).await,
                 _ => {}
             }
         }
     });
 
     Ok((
-        ControllerHandle { screen, permissions, peer_fingerprint, outbound: out_tx, audio_on, close },
+        ControllerHandle { screen, permissions, peer_fingerprint, outbound: out_tx, audio_on, close, support },
         ev_rx,
     ))
 }

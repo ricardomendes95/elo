@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use elo_client_core::host::{ApproveFn, EventFn};
+use elo_client_core::support::SupportPolicy;
 use elo_protocol::Permissions;
 use elo_session::Keypair;
 
@@ -26,6 +27,7 @@ pub struct HostSettings {
     pub totp_secret: Option<Vec<u8>>,
     pub permissions: Permissions,
     pub show_pointer: bool,
+    pub support_policy: SupportPolicy,
 }
 
 impl HostSettings {
@@ -48,6 +50,7 @@ impl HostSettings {
                 audio: c.allow_audio,
             },
             show_pointer: c.show_pointer,
+            support_policy: c.support_policy(),
         }
     }
 }
@@ -102,13 +105,15 @@ pub fn friendly_directory_error(e: &str) -> String {
 /// Mantém o ID curto registrado. Diretório HTTPS: registra com o hash do
 /// MachineGuid (número estável, mesmo após reinstalar), repete a cada ~6 h e
 /// quando `node_id()` muda; `on_id` recebe o número. Relay TCP (`host:porta`):
-/// comportamento antigo com `short_id` aleatório.
+/// comportamento antigo com `short_id` aleatório. `enabled` é consultado a cada
+/// ciclo: com o ID curto desligado nas configurações, nada é enviado ao servidor.
 pub fn spawn_directory(
     directory: String,
     short_id: String,
     node_id: Arc<dyn Fn() -> String + Send + Sync>,
     state: Option<SharedShort>,
     on_id: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    enabled: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     use elo_client_core::shortid;
     if shortid::is_http(&directory) {
@@ -141,7 +146,7 @@ pub fn spawn_directory(
                 let valid = node.len() > 16 && node.chars().all(|c| c.is_ascii_alphanumeric());
                 let due = last_ok.map_or(true, |t| t.elapsed() >= REREGISTER)
                     || node != last_node;
-                if valid && due && std::time::Instant::now() >= retry_at {
+                if valid && due && std::time::Instant::now() >= retry_at && enabled() {
                     if let Some(st) = &state {
                         st.lock().unwrap().registering = true;
                     }
@@ -177,6 +182,10 @@ pub fn spawn_directory(
     }
     tokio::spawn(async move {
         loop {
+            if !enabled() {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
             let node_id = node_id();
             match elo_client_core::rendezvous::register_directory(&directory, &short_id, &node_id).await {
                 Ok(mut conn) => {
@@ -200,9 +209,13 @@ pub fn spawn_directory(
 pub struct HostRun {
     pub node: elo_p2p::Node,
     pub keypair: Keypair,
-    pub download_dir: PathBuf,
+    /// Pasta de recebidos, resolvida a cada conexão (o usuário do console pode
+    /// mudar; no serviço é a pasta Downloads dele, não a do SYSTEM).
+    pub download_dir: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     pub settings: Arc<dyn Fn() -> HostSettings + Send + Sync>,
     pub approver: ApproveFn,
+    /// Pergunta ao usuário sobre pedidos de acesso de suporte (SSH).
+    pub support_approver: ApproveFn,
     pub on_event: EventFn,
     pub status: Arc<Mutex<String>>,
     pub online_text: String,
@@ -320,6 +333,8 @@ pub async fn run(h: HostRun) {
             }
 
             let s = (h.settings)();
+            let download_dir = (h.download_dir)();
+            let clip_dir = crate::userdirs::clip_dir_for(&download_dir);
             let fwd = h.on_event.clone();
             let (cur, sup) = (current.clone(), superseded.clone());
             let on_event: elo_client_core::host::EventFn = Arc::new(move |ev| {
@@ -350,10 +365,15 @@ pub async fn run(h: HostRun) {
                 on_event: Some(on_event),
                 permissions: s.permissions,
                 fps: 30,
-                download_dir: h.download_dir.clone(),
+                download_dir,
                 prefer_h264: true,
                 show_pointer: s.show_pointer,
                 link_out: h.link_out.clone(),
+                clip_dir,
+                support_policy: s.support_policy,
+                support_approver: Some(h.support_approver.clone()),
+                support_target: "127.0.0.1:22".to_string(),
+                support_skip_provision: false,
             };
             let (cur, sup) = (current.clone(), superseded.clone());
             // Chamado só depois que o novo controlador autenticou.
@@ -401,7 +421,7 @@ pub async fn run(h: HostRun) {
     }
     #[cfg(not(windows))]
     {
-        let _ = (&h.keypair, &h.download_dir, &h.settings, &h.approver, &h.on_event, &h.after_session, &h.online_text);
+        let _ = (&h.keypair, &h.download_dir, &h.settings, &h.approver, &h.support_approver, &h.on_event, &h.after_session, &h.online_text);
         spawn_health_log(h.node.clone(), Arc::new(Mutex::new(None)), h.short.clone());
         *h.status.lock().unwrap() = "pronto para conectar (servir a própria tela requer Windows)".into();
         std::future::pending::<()>().await

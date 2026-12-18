@@ -52,6 +52,8 @@ async fn main() -> Result<()> {
             HostEvent::AuthFailed { peer, reason } => println!("falha de autenticação de {}: {reason}", peer.name),
             HostEvent::Pointer { x, y, .. } => println!("ponteiro: {x},{y}"),
             HostEvent::FileReceived { path } => println!("arquivo recebido: {}", path.display()),
+            HostEvent::Notice(text) => println!("aviso: {text}"),
+            _ => {}
         }));
         let kp = keypair.clone();
         tokio::spawn(async move {

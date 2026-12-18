@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cópia de referência da "artifact configuration" cadastrada no projeto do SignPath
+     (slug: elo-exes). O SignPath usa a versão salva no painel dele; mantenha as duas iguais.
+     O artefato enviado pelo workflow é um ZIP com elo-X.Y.Z-x64.exe e elo-X.Y.Z-x86.exe. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="elo-*-x64.exe" product-name="Elo">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="elo-*-x86.exe" product-name="Elo">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

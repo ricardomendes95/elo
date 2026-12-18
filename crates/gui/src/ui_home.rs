@@ -48,6 +48,19 @@ pub fn draw_shell(app: &mut App, ctx: &egui::Context) {
             });
         });
 
+    // Acesso de suporte (SSH) ligado por quem está conectado.
+    if let Some(name) = app.host_support.clone() {
+        egui::TopBottomPanel::top("host-support")
+            .frame(egui::Frame::none().fill(pal.warn.linear_multiply(0.25)).inner_margin(egui::Margin::symmetric(16.0, 6.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, pal.warn);
+                    ui.label(egui::RichText::new("Acesso de suporte (SSH) ativo").strong().color(pal.text));
+                    ui.label(egui::RichText::new(format!("para {name}; termina com a sessão")).small().color(pal.muted));
+                });
+            });
+    }
+
     // Someone is connected to THIS computer.
     let mut kick = false;
     let mut open_chat = false;
@@ -207,7 +220,16 @@ fn page_home(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             let st = app.short_state.lock().unwrap().clone();
             let http = elo_client_core::shortid::is_http(&app.config.directory_url());
-            if http && app.my_short_id.len() != 9 {
+            if !app.config.use_directory {
+                ui.label(egui::RichText::new("ID curto desligado").size(20.0).strong().color(pal.muted));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("O endereço Elo (abaixo) e a rede local continuam funcionando. Para usar o ID de 9 dígitos, ligue em Configurações → Conexão.")
+                        .small()
+                        .color(pal.muted),
+                );
+                ui.add_space(6.0);
+            } else if http && app.my_short_id.len() != 9 {
                 let (msg, col) = match &st.error {
                     Some(e) => (e.clone(), pal.muted),
                     None => ("registrando ID curto…".to_string(), pal.muted),
@@ -345,19 +367,24 @@ fn update_card(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     if do_update {
-        let rt = app.rt.handle().clone();
-        let tray_hwnd = app.tray.as_ref().map_or(0, |t| t.hwnd());
-        app.run_bg(ui.ctx(), "update", move || {
-            crate::update::download_and_launch(&rt, &release).map_err(|e| format!("Não foi possível atualizar: {e}"))?;
-            // O auxiliar espera este Elo fechar para trocar o exe.
-            if !crate::tray::post_quit(tray_hwnd) {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                std::process::exit(0);
-            }
-            Ok("Atualizando… o Elo vai reabrir em instantes.".to_string())
-        });
+        start_update(app, ui.ctx(), release);
     }
     ui.add_space(12.0);
+}
+
+/// Baixa a release e abre o auxiliar (só chamado por um clique do usuário).
+pub fn start_update(app: &mut App, ctx: &egui::Context, release: elo_client_core::update::Release) {
+    let rt = app.rt.handle().clone();
+    let tray_hwnd = app.tray.as_ref().map_or(0, |t| t.hwnd());
+    app.run_bg(ctx, "update", move || {
+        crate::update::download_and_launch(&rt, &release).map_err(|e| format!("Não foi possível atualizar: {e}"))?;
+        // O auxiliar espera este Elo fechar para trocar o exe.
+        if !crate::tray::post_quit(tray_hwnd) {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::process::exit(0);
+        }
+        Ok("Atualizando… o Elo vai reabrir em instantes.".to_string())
+    });
 }
 
 /// Cartão no topo da tela inicial para instalar o Elo no Windows (um clique →

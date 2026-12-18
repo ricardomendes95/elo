@@ -35,6 +35,14 @@ pub enum Msg {
     Pointer { x: i32, y: i32, ax: i32, ay: i32, aw: u32, ah: u32 },
     Chat { name: String, text: String },
     File { path: String },
+    /// Pedido de acesso de suporte (SSH); a resposta volta em `SupportApproveReply`.
+    SupportApprove { id: u64, name: String, fp: String },
+    SupportApproveReply { id: u64, allow: bool },
+    ClipSending { count: usize, bytes: u64 },
+    ClipSent { count: usize },
+    ClipReceived { count: usize },
+    Notice { text: String },
+    SupportActive { name: String, active: bool },
     Kick,
 }
 
@@ -125,6 +133,21 @@ pub fn spawn_gui_server(
                         Msg::Pointer { x, y, ax, ay, aw, ah } => UiEvent::Pointer { x, y, area: (ax, ay, aw, ah) },
                         Msg::Chat { name, text } => UiEvent::Chat { name, text },
                         Msg::File { path } => UiEvent::File { path: path.into() },
+                        Msg::SupportApprove { id, name, fp } => {
+                            let (otx, orx) = oneshot::channel::<bool>();
+                            let tx2 = tx.clone();
+                            tokio::spawn(async move {
+                                let allow = orx.await.unwrap_or(false);
+                                let _ = tx2.send(Msg::SupportApproveReply { id, allow }).await;
+                            });
+                            alert = Some(name.clone());
+                            UiEvent::SupportApproval { name, fp, reply: otx }
+                        }
+                        Msg::ClipSending { count, bytes } => UiEvent::ClipSending { count, bytes },
+                        Msg::ClipSent { count } => UiEvent::ClipSent { count },
+                        Msg::ClipReceived { count } => UiEvent::ClipReceived { count },
+                        Msg::Notice { text } => UiEvent::Notice { text },
+                        Msg::SupportActive { name, active } => UiEvent::SupportActive { name, active },
                         _ => continue,
                     };
                     if ui.send(ev).is_err() {
@@ -183,7 +206,7 @@ impl WorkerLink {
                         let mut lines = BufReader::new(r).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
                             match serde_json::from_str::<Msg>(&line) {
-                                Ok(Msg::ApproveReply { id, allow }) => {
+                                Ok(Msg::ApproveReply { id, allow } | Msg::SupportApproveReply { id, allow }) => {
                                     if let Some(s) = l.pending.lock().unwrap().remove(&id) {
                                         let _ = s.send(allow);
                                     }
@@ -227,11 +250,20 @@ impl WorkerLink {
 
     /// Ask the user (through the GUI) to allow `name`. False when no GUI.
     pub async fn approve(&self, name: String, fp: String) -> bool {
+        self.ask(|id| Msg::Approve { id, name, fp }).await
+    }
+
+    /// Como `approve`, mas para o pedido de acesso de suporte (SSH).
+    pub async fn approve_support(&self, name: String, fp: String) -> bool {
+        self.ask(|id| Msg::SupportApprove { id, name, fp }).await
+    }
+
+    async fn ask(&self, make: impl FnOnce(u64) -> Msg) -> bool {
         let Some(tx) = self.out.lock().unwrap().clone() else { return false };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (otx, orx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, otx);
-        if tx.send(Msg::Approve { id, name, fp }).await.is_err() {
+        if tx.send(make(id)).await.is_err() {
             return false;
         }
         tokio::time::timeout(Duration::from_secs(120), orx).await.ok().and_then(|r| r.ok()).unwrap_or(false)

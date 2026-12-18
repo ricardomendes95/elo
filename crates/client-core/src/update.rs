@@ -23,6 +23,8 @@ pub struct Release {
     pub asset_url: String,
     /// SHA-256 do asset em hexadecimal minúsculo, informado pelo GitHub.
     pub sha256: String,
+    /// Notas da release (campo `body` do GitHub, em Markdown).
+    pub notes: String,
 }
 
 /// `X.Y.Z` → números; partes ausentes ou não numéricas contam como 0.
@@ -91,6 +93,7 @@ fn parse_latest(body: &str, current: &str, asset_suffix: &str) -> Result<Option<
         asset_name: asset["name"].as_str().unwrap_or_default().to_string(),
         asset_url: asset["browser_download_url"].as_str().unwrap_or_default().to_string(),
         sha256,
+        notes: v["body"].as_str().unwrap_or_default().to_string(),
     }))
 }
 
@@ -130,7 +133,7 @@ mod tests {
 
     #[test]
     fn picks_asset_for_arch() {
-        let body = r#"{"tag_name":"v0.4.0","html_url":"https://github.com/x/y/releases/tag/v0.4.0","draft":false,"prerelease":false,
+        let body = r#"{"tag_name":"v0.4.0","html_url":"https://github.com/x/y/releases/tag/v0.4.0","draft":false,"prerelease":false,"body":"- novidade A\n- novidade B",
           "assets":[
             {"name":"elo-0.4.0-x86.exe","browser_download_url":"https://github.com/a/x86","digest":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
             {"name":"elo-0.4.0-x64.exe","browser_download_url":"https://github.com/a/x64","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}"#;
@@ -138,6 +141,7 @@ mod tests {
         assert_eq!(r.version, "0.4.0");
         assert_eq!(r.asset_url, "https://github.com/a/x64");
         assert_eq!(r.sha256, "b".repeat(64));
+        assert_eq!(r.notes, "- novidade A\n- novidade B");
         let r = parse_latest(body, "0.3.9", "-x86.exe").unwrap().unwrap();
         assert_eq!(r.sha256, "a".repeat(64));
         assert!(parse_latest(body, "0.4.0", "-x64.exe").unwrap().is_none());

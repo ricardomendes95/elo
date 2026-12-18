@@ -12,7 +12,8 @@ use elo_client_core::controller::{ControllerEvent, ControllerHandle};
 use elo_protocol::{InputEvent, MonitorInfo, MouseButton};
 
 use crate::theme::{self, primary_button};
-use crate::{keymap, short_fp, App, Conn};
+use crate::ui_support::SupportUi;
+use crate::{format_size, keymap, short_fp, App, Conn};
 
 pub struct Session {
     pub handle: ControllerHandle,
@@ -42,11 +43,18 @@ pub struct Session {
     input_blocked: bool,
     /// Pedido de bloqueio/desbloqueio aguardando resposta do host (desde quando).
     block_pending: Option<Instant>,
+    /// Acesso de suporte por SSH (ver `ui_support.rs`).
+    pub support: SupportUi,
+    /// O seletor de arquivos está aberto (numa thread à parte).
+    picking_files: bool,
+    pick_tx: smpsc::Sender<Vec<std::path::PathBuf>>,
+    pick_rx: smpsc::Receiver<Vec<std::path::PathBuf>>,
 }
 
 impl Session {
     pub fn new(handle: ControllerHandle, events: mpsc::Receiver<ControllerEvent>, label: String) -> Self {
         let (res_tx, res_rx) = smpsc::channel();
+        let (pick_tx, pick_rx) = smpsc::channel();
         Session {
             handle,
             events,
@@ -70,8 +78,40 @@ impl Session {
             sending_files: 0,
             input_blocked: false,
             block_pending: None,
+            support: SupportUi::default(),
+            picking_files: false,
+            pick_tx,
+            pick_rx,
         }
     }
+}
+
+/// Envia um arquivo ao host (leitura e envio fora da thread da UI). Usado pelo
+/// arrastar-e-soltar e pelo botão "Enviar arquivo…".
+fn queue_file_send(session: &mut Session, rt: &tokio::runtime::Runtime, ctx: &egui::Context, path: std::path::PathBuf, toasts: &mut Vec<(String, bool)>) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
+    let id = session.next_file_id;
+    session.next_file_id += 1;
+    session.sending_files += 1;
+    session.notice = Some((format!("Enviando {name}…"), Instant::now()));
+    toasts.push((format!("Enviando {name}…"), false));
+    let h = session.handle.clone();
+    let tx = session.res_tx.clone();
+    let c = ctx.clone();
+    rt.spawn(async move {
+        let res = match tokio::fs::read(&path).await {
+            Ok(bytes) => match h.send_file(id, &name, &bytes).await {
+                Ok(()) => Ok(format!("{name} enviado.")),
+                Err(e) => {
+                    tracing::warn!(error = %e, "falha ao enviar arquivo");
+                    Err(format!("Não consegui enviar {name}: {e}"))
+                }
+            },
+            Err(e) => Err(format!("Não consegui ler o arquivo {name}: {e}")),
+        };
+        let _ = tx.send(("file", res));
+        c.request_repaint();
+    });
 }
 
 pub fn drive_session(app: &mut App, ctx: &egui::Context) {
@@ -96,6 +136,15 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
             Ok(m) if m.is_empty() => {}
             Ok(m) => new_toasts.push((m, false)),
             Err(e) => new_toasts.push((e, true)),
+        }
+    }
+
+    new_toasts.extend(session.support.poll());
+    // Arquivos escolhidos no seletor do botão "Enviar arquivo…".
+    while let Ok(paths) = session.pick_rx.try_recv() {
+        session.picking_files = false;
+        for path in paths {
+            queue_file_send(session, &app.rt, ctx, path, &mut new_toasts);
         }
     }
 
@@ -131,7 +180,25 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
                 session.chat.push(format!("host: {text}"));
                 session.chat_open = true;
             }
-            Ok(ControllerEvent::FileReceived { path }) => session.chat.push(format!("[arquivo recebido: {}]", path.display())),
+            Ok(ControllerEvent::FileReceived { path }) => {
+                // Arquivos colados (Ctrl+V) passam por aqui e são movidos logo depois: só o nome vale.
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
+                session.chat.push(format!("[arquivo recebido: {name}]"));
+                new_toasts.push((format!("Arquivo recebido: {name} (pasta Downloads)"), false));
+            }
+            Ok(ControllerEvent::ClipboardFilesSending { count, bytes }) => {
+                new_toasts.push((format!("Copiando {count} arquivo(s) para o outro computador… ({})", format_size(bytes)), false));
+            }
+            Ok(ControllerEvent::ClipboardFilesSent { count }) => {
+                new_toasts.push((format!("{count} arquivo(s) prontos: dê Ctrl+V no outro computador."), false));
+            }
+            Ok(ControllerEvent::ClipboardFilesReceived { count }) => {
+                new_toasts.push((format!("Pronto: {count} arquivo(s) na área de transferência — use Ctrl+V onde quiser colar."), false));
+            }
+            Ok(ControllerEvent::Notice(text)) => new_toasts.push((text, false)),
+            Ok(ControllerEvent::SupportState { active, user, port, error }) => {
+                new_toasts.extend(session.support.on_state(active, &user, port, error));
+            }
             // O bridge já aplica a área de transferência sozinho; aqui só avisamos.
             Ok(ControllerEvent::Clipboard(_)) => {
                 new_toasts.push(("Área de transferência recebida do computador remoto.".to_string(), false));
@@ -169,6 +236,9 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
     let mut select_monitor: Option<u32> = None;
     let mut sas = false;
     let mut toggle_block: Option<bool> = None;
+    let mut pick_files = false;
+    let mut start_support = false;
+    let can_files = session.handle.permissions.file_transfer;
     // Sem resposta em 4 s: o host provavelmente é de uma versão antiga.
     if session.block_pending.is_some_and(|t| t.elapsed() >= Duration::from_secs(4)) {
         session.block_pending = None;
@@ -245,13 +315,35 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
                         session.fullscreen = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                     }
-                    if ui
-                        .selectable_label(always_on_top, "Manter no topo")
-                        .on_hover_text("Mantém esta janela acima das outras para você navegar sem perder a sessão de vista.")
+                    ui.menu_button("Mais", |ui| {
+                        if ui
+                            .selectable_label(always_on_top, "Manter no topo")
+                            .on_hover_text("Mantém esta janela acima das outras para você navegar sem perder a sessão de vista.")
+                            .clicked()
+                        {
+                            always_on_top = !always_on_top;
+                            new_toasts.push((if always_on_top { "Janela mantida no topo." } else { "Janela volta ao normal." }.to_string(), false));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("Suporte (SSH)")
+                            .on_hover_text("Libera um acesso SSH temporário ao outro computador para ferramentas de suporte (ex.: Claude Code). O outro lado precisa aprovar.")
+                            .clicked()
+                        {
+                            start_support = true;
+                            ui.close_menu();
+                        }
+                    });
+                    if !can_files {
+                        ui.add_enabled(false, egui::Button::new("Enviar arquivo…")).on_disabled_hover_text("O outro computador não permite arquivos.");
+                    } else if session.picking_files {
+                        ui.add_enabled(false, egui::Button::new("Enviar arquivo…")).on_disabled_hover_text("Escolha os arquivos na janela aberta.");
+                    } else if ui
+                        .button("Enviar arquivo…")
+                        .on_hover_text("Escolhe arquivos para enviar ao outro computador (também dá para arrastá-los para a tela)")
                         .clicked()
                     {
-                        always_on_top = !always_on_top;
-                        new_toasts.push((if always_on_top { "Janela mantida no topo." } else { "Janela volta ao normal." }.to_string(), false));
+                        pick_files = true;
                     }
                     if ui
                         .button(if session.chat_open { "Fechar chat" } else { "Chat" })
@@ -350,32 +442,31 @@ pub fn drive_session(app: &mut App, ctx: &egui::Context) {
     let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
     for f in dropped {
         if let Some(path) = f.path {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
-            let id = session.next_file_id;
-            session.next_file_id += 1;
-            session.sending_files += 1;
-            session.notice = Some((format!("Enviando {name}…"), Instant::now()));
-            new_toasts.push((format!("Enviando {name}…"), false));
-            let h = session.handle.clone();
-            let tx = session.res_tx.clone();
-            let c = ctx.clone();
-            // Leitura e envio fora da thread da UI.
-            app.rt.spawn(async move {
-                let res = match tokio::fs::read(&path).await {
-                    Ok(bytes) => match h.send_file(id, &name, &bytes).await {
-                        Ok(()) => Ok(format!("{name} enviado.")),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "falha ao enviar arquivo");
-                            Err(format!("Não consegui enviar {name}: {e}"))
-                        }
-                    },
-                    Err(e) => Err(format!("Não consegui ler o arquivo {name}: {e}")),
-                };
-                let _ = tx.send(("file", res));
-                c.request_repaint();
-            });
+            queue_file_send(session, &app.rt, ctx, path, &mut new_toasts);
         }
     }
+    if pick_files {
+        session.picking_files = true;
+        let (tx, c) = (session.pick_tx.clone(), ctx.clone());
+        // O seletor bloqueia: roda numa thread própria.
+        std::thread::spawn(move || {
+            let paths = rfd::FileDialog::new().pick_files().unwrap_or_default();
+            let _ = tx.send(paths);
+            c.request_repaint();
+        });
+    }
+
+    // ---- suporte (SSH) ----
+    if start_support {
+        if session.support.is_idle() {
+            let label = session.label.clone();
+            session.support.start(&app.rt, session.handle.clone(), label, ctx);
+        } else {
+            session.support.open = true;
+        }
+    }
+    let label = session.label.clone();
+    new_toasts.extend(session.support.panel(ctx, &pal, &app.rt, &session.handle, &label));
 
     // ---- input ----
     let screen = session.frame_size;

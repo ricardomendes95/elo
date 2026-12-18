@@ -1,0 +1,99 @@
+# Gera os executáveis do Windows (x64 e x86) num runner do GitHub, manda assinar no
+# SignPath (aprovação manual a cada release) e publica no release da tag.
+# Dispara ao enviar uma tag vX.Y.Z. Requer o segredo SIGNPATH_API_TOKEN e as variáveis
+# SIGNPATH_ORGANIZATION_ID (Settings → Secrets and variables → Actions).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  windows:
+    # Só roda depois de o SignPath estar configurado (variável SIGNPATH_ORGANIZATION_ID).
+    if: vars.SIGNPATH_ORGANIZATION_ID != ''
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: versão
+        id: v
+        shell: bash
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: conferir a tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_NAME#v}" != "${{ steps.v.outputs.version }}" ]; then
+            echo "A tag $GITHUB_REF_NAME não bate com a versão ${{ steps.v.outputs.version }} do Cargo.toml"; exit 1
+          fi
+
+      - name: build x64
+        run: cargo build -p elo-gui --release --target x86_64-pc-windows-msvc
+
+      - name: build x86
+        run: cargo build -p elo-gui --release --target i686-pc-windows-msvc
+
+      - name: testes
+        run: cargo test
+
+      - name: juntar os executáveis
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/x86_64-pc-windows-msvc/release/elo.exe "dist/elo-${{ steps.v.outputs.version }}-x64.exe"
+          cp target/i686-pc-windows-msvc/release/elo.exe "dist/elo-${{ steps.v.outputs.version }}-x86.exe"
+
+      - name: enviar os executáveis sem assinatura
+        id: unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: elo-unsigned
+          path: dist/*.exe
+
+      - name: assinar no SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: elo
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: elo-exes
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: publicar no release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" signed/*.exe --clobber
+          else
+            v="${GITHUB_REF_NAME#v}"
+            awk -v v="$v" '/^## /{p=($2==v)} p&&!/^## /' CHANGELOG.md > notas.md
+            gh release create "$GITHUB_REF_NAME" signed/*.exe --title "Elo $GITHUB_REF_NAME" --notes-file notas.md
+          fi
+
+      - name: guardar os assinados (execução manual)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: elo-signed
+          path: signed/*.exe

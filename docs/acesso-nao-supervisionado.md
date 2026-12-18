@@ -88,7 +88,7 @@ o Elo elevado; com o serviço isso já vale).
   **supervisor** que lança `elo.exe --session-worker` como **SYSTEM na sessão ativa do console**
   (`CreateProcessAsUser`), e por isso o worker **segue o desktop seguro** (tela de bloqueio, UAC). Inicia com o Windows, antes do login.
   Arquitetura completa: [arquitetura.md](arquitetura.md).
-- **Estado do serviço** em `C:\ProgramData\elo`: `node.key`, `host.key`, `config.json`, `ipc.token`, `logs\`, `recebidos\`.
+- **Estado do serviço** em `C:\ProgramData\elo`: `node.key`, `host.key`, `config.json`, `ipc.token`, `logs\`, `recebidos\` (sem uso desde a 0.3.11).
   Ao instalar, o Elo **copia** a sua identidade e a configuração (incluindo a senha fixa) para lá — por isso **defina a
   senha fixa e salve ANTES de instalar o serviço**. O worker **relê `config.json` a cada conexão**; a GUI grava a
   configuração nos dois lugares (a instalação dá permissão de modificação ao grupo Users).
@@ -99,7 +99,11 @@ o Elo elevado; com o serviço isso já vale).
   para aprovar pedidos**; sem ela, pedidos são negados. Sem senha fixa, o serviço não tem senha de sessão: entra
   quem for pareado, tiver a senha fixa, acesso aberto, ou for aprovado. (No serviço não há tela para mostrar uma
   senha de sessão, então `otp` é ignorado lá e vale a senha fixa.)
-- Arquivos recebidos no serviço vão para `C:\ProgramData\elo\recebidos`.
+- Arquivos recebidos no serviço vão para a pasta **Downloads do usuário logado no console**, resolvida a cada conexão
+  (`WTSQueryUserToken` + `SHGetKnownFolderPath`); sem usuário, `C:\Users\Public\Downloads`. Arquivos colados com Ctrl+V
+  esperam na subpasta oculta `.elo-colar`.
+- O acesso de suporte por SSH (`support_policy`) só funciona com o serviço instalado; o worker pede a aprovação à GUI por
+  IPC e nega se não houver GUI ou se a tela estiver bloqueada.
 - Comandos equivalentes (elevados): `elo.exe --install-service` / `elo.exe --uninstall-service`; o serviço em si roda
   via `elo.exe --service`.
 - **Ressalva honesta (não verificado em execução):** o serviço, o worker na sessão do console, o acesso com a tela
@@ -129,6 +133,11 @@ Todos os campos têm padrão (`#[serde(default)]`); arquivos antigos continuam c
 | `directory` | string, `""` | Servidor de diretório (`host:porta`) para IDs curtos. |
 | `short_id` | string de 9 dígitos | ID curto desta máquina (gerado na primeira execução). |
 | `display_name` | string, `""` | Nome enviado aos hosts (vazio = usuário do SO). |
+| `support_policy` | `"off"` \| `"ask"` \| `"allow"`, `"ask"` | Acesso de suporte por SSH pedido por quem controla: nega, pergunta ou aceita (precisa do serviço instalado). |
+| `check_updates` | bool, `true` | Consulta as releases do GitHub; desligado, o Elo não contata o GitHub. |
+| `use_directory` | bool, `true` | Usa o servidor de ID curto; desligado, não registra nem consulta o diretório. |
+| `privacy_seen` | bool, `false` | O aviso de privacidade da primeira execução já foi mostrado. |
+| `last_seen_version` | string, `""` | Última versão cujas novidades foram mostradas; vazio = primeira execução (só grava a versão, sem mostrar). |
 | `favorites` | lista de `{name, address, lan, password}` | Favoritos. |
 
 (Um campo antigo `approval_required`, se existir num arquivo, é ignorado.)
@@ -136,8 +145,9 @@ Todos os campos têm padrão (`#[serde(default)]`); arquivos antigos continuam c
 ## Onde ficam os dados
 
 - `%APPDATA%\elo\` (Windows) / `~/.config/elo/`: `node.key`, `host.key`, `config.json`, `logs\`.
-- `C:\ProgramData\elo\`: o mesmo, para o serviço, mais `ipc.token` e `recebidos\`.
+- `C:\ProgramData\elo\`: o mesmo, para o serviço, mais `ipc.token`.
 - **Logs**: um arquivo por dia, `logs\elo-AAAA-MM-DD.log`; ao iniciar, arquivos com mais de **14 dias** na pasta de logs
   são apagados. A aba **Configurações → Logs** mostra as últimas 2000 linhas (WARN em amarelo, ERROR em vermelho), com
   **Copiar**, **Limpar visualização** e **Abrir pasta**.
-- Arquivos recebidos na GUI vão para a pasta Downloads do usuário (ou a pasta atual se não existir).
+- Arquivos recebidos vão para a pasta Downloads do usuário (ou a pasta atual se não existir).
+- `%LOCALAPPDATA%\elo\suporte.json`: existe só enquanto um acesso de suporte (SSH) está ativo no controlador.

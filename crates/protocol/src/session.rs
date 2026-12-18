@@ -154,6 +154,28 @@ pub enum SessionMsg {
     /// Host -> controller: the real state after a `BlockInput`; `error` is set
     /// when the request could not be honoured.
     InputBlocked { on: bool, error: Option<String> },
+
+    // ---- arquivos pela área de transferência e acesso de suporte (acrescentadas) ----
+    /// Qualquer direção: os arquivos com estes ids (já enviados por
+    /// `FileOffer`/`FileChunk`/`FileDone` nesta sessão) foram copiados na área de
+    /// transferência de quem enviou; o receptor os coloca na sua como lista de arquivos.
+    ClipboardFiles { ids: Vec<TransferId> },
+    /// Controller -> host: pede acesso de suporte por SSH com esta chave pública
+    /// OpenSSH (uma linha).
+    SupportRequest { pubkey: String },
+    /// Host -> controller: resposta ao `SupportRequest`.
+    SupportReply { ok: bool, user: String, error: Option<String> },
+    /// Controller -> host: encerra o acesso de suporte.
+    SupportStop,
+    /// Controller -> host: abre uma conexão TCP do host para o sshd local
+    /// (sempre 127.0.0.1:22 no host; a porta não vem do controller).
+    TunnelOpen { id: u32 },
+    /// Host -> controller: resultado do `TunnelOpen`.
+    TunnelOpened { id: u32, error: Option<String> },
+    /// Qualquer direção: bytes do túnel `id`.
+    TunnelData { id: u32, data: Vec<u8> },
+    /// Qualquer direção: fecha o túnel `id`.
+    TunnelClose { id: u32 },
 }
 
 /// One of the host's displays.
@@ -194,6 +216,21 @@ mod tests {
     }
 
     #[test]
+    fn support_and_clipboard_files_variant_indices_are_stable() {
+        let idx = |m: &SessionMsg| bincode::serialize(m).unwrap()[0];
+        assert_eq!(idx(&SessionMsg::ClipboardFiles { ids: vec![] }), 29);
+        assert_eq!(idx(&SessionMsg::SupportRequest { pubkey: String::new() }), 30);
+        assert_eq!(idx(&SessionMsg::SupportReply { ok: true, user: String::new(), error: None }), 31);
+        assert_eq!(idx(&SessionMsg::SupportStop), 32);
+        assert_eq!(idx(&SessionMsg::TunnelOpen { id: 1 }), 33);
+        assert_eq!(idx(&SessionMsg::TunnelOpened { id: 1, error: None }), 34);
+        assert_eq!(idx(&SessionMsg::TunnelData { id: 1, data: vec![] }), 35);
+        assert_eq!(idx(&SessionMsg::TunnelClose { id: 1 }), 36);
+        let b = bincode::serialize(&SessionMsg::TunnelData { id: 7, data: vec![9, 8] }).unwrap();
+        assert_eq!(b, [35, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9, 8]);
+    }
+
+    #[test]
     fn session_msg_roundtrips_via_bincode() {
         let msgs = vec![
             SessionMsg::AuthRequired { salt: [7u8; 16] },
@@ -216,6 +253,14 @@ mod tests {
             SessionMsg::FileDone { id: 1 },
             SessionMsg::BlockInput { on: true },
             SessionMsg::InputBlocked { on: false, error: Some("x".into()) },
+            SessionMsg::ClipboardFiles { ids: vec![1, 2, 3] },
+            SessionMsg::SupportRequest { pubkey: "ssh-ed25519 AAAA x".into() },
+            SessionMsg::SupportReply { ok: false, user: "u".into(), error: Some("e".into()) },
+            SessionMsg::SupportStop,
+            SessionMsg::TunnelOpen { id: 4 },
+            SessionMsg::TunnelOpened { id: 4, error: None },
+            SessionMsg::TunnelData { id: 4, data: vec![1, 2, 3] },
+            SessionMsg::TunnelClose { id: 4 },
         ];
         for m in msgs {
             let bytes = bincode::serialize(&m).unwrap();

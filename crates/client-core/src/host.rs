@@ -29,11 +29,12 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::audio::AudioCapture;
-use crate::clipboard::ClipboardBridge;
+use crate::clipboard::{ClipOut, ClipProgress, ClipboardBridge};
 use crate::codec::Encoder;
 use crate::codec_h264::H264Encoder;
 use crate::rendezvous::{auth_proof, register_host};
-use crate::transfer::{chunks, IncomingFile};
+use crate::support::{HostSupport, SupportDone, SupportPolicy};
+use crate::transfer::{chunks, reset_clip_dir, stage_clip_files, IncomingSet};
 use crate::{totp, Capture, InputSink};
 
 /// Who is connecting.
@@ -56,6 +57,16 @@ pub enum HostEvent {
     Pointer { x: i32, y: i32, area: (i32, i32, u32, u32) },
     Chat { peer: PeerInfo, text: String },
     FileReceived { path: PathBuf },
+    /// Começou a enviar arquivos copiados no host (Ctrl+C) ao controlador.
+    ClipboardFilesSending { count: usize, bytes: u64 },
+    /// Terminou de enviar `count` arquivos copiados.
+    ClipboardFilesSent { count: usize },
+    /// `count` arquivos do controlador foram colocados na área de transferência do host.
+    ClipboardFilesReceived { count: usize },
+    /// Aviso para a UI (pasta ignorada, limite excedido, falha de envio…).
+    Notice(String),
+    /// O acesso de suporte (SSH) do controlador foi ativado/desativado.
+    SupportActive { peer: PeerInfo, active: bool },
 }
 
 /// Control a live host session from the host's own UI.
@@ -158,11 +169,23 @@ pub struct HostOptions {
     /// controlador fica ativa, o host grava `Some(link)`; ao desconectar, `None`.
     /// A UI do host lê daqui para enviar arquivos/clipboard ao controlador.
     pub link_out: Option<std::sync::Arc<std::sync::Mutex<Option<HostLink>>>>,
+    /// Pasta onde os arquivos colados pela área de transferência ficam até o
+    /// Ctrl+V. O conteúdo antigo é apagado a cada sessão.
+    pub clip_dir: PathBuf,
+    /// O que fazer com pedidos de acesso de suporte por SSH.
+    pub support_policy: SupportPolicy,
+    /// Pergunta ao usuário do host (usado com [`SupportPolicy::Ask`]; sem isto, nega).
+    pub support_approver: Option<ApproveFn>,
+    /// Destino dos túneis de suporte. Padrão `127.0.0.1:22`; existe só para testes.
+    pub support_target: String,
+    /// Só para testes: pula a preparação do sshd (e a exigência do Windows).
+    pub support_skip_provision: bool,
 }
 
 impl HostOptions {
     /// Password-only options (the classic behaviour).
     pub fn with_password(password: &str, permissions: Permissions, fps: u32, download_dir: PathBuf) -> Self {
+        let clip_dir = download_dir.join(".elo-colar");
         Self {
             password: password.to_string(),
             open_access: false,
@@ -176,6 +199,11 @@ impl HostOptions {
             prefer_h264: true,
             show_pointer: true,
             link_out: None,
+            clip_dir,
+            support_policy: SupportPolicy::Ask,
+            support_approver: None,
+            support_target: "127.0.0.1:22".to_string(),
+            support_skip_provision: false,
         }
     }
 
@@ -564,20 +592,48 @@ where
         }
     }
 
-    // Clipboard (text) both ways.
-    let (clip_tx, mut clip_rx) = mpsc::channel::<String>(8);
-    let clipboard = if permissions.clipboard { ClipboardBridge::start(clip_tx) } else { None };
+    // Clipboard (text and files) both ways.
+    let files_ok = permissions.file_transfer && permissions.clipboard;
+    if files_ok {
+        reset_clip_dir(&opts.clip_dir).await;
+    }
+    let (clip_tx, mut clip_rx) = mpsc::channel::<ClipOut>(8);
+    let clipboard = if permissions.clipboard { ClipboardBridge::start(clip_tx, files_ok) } else { None };
     let clip_out = out_tx.clone();
+    let clip_events = opts.on_event.clone();
     let clip_task = tokio::spawn(async move {
-        while let Some(t) = clip_rx.recv().await {
-            if clip_out.send(encode_msg(&SessionMsg::Clipboard(t))).await.is_err() {
-                break;
+        let emit = move |e: HostEvent| {
+            if let Some(f) = &clip_events {
+                f(e);
+            }
+        };
+        while let Some(c) = clip_rx.recv().await {
+            match c {
+                ClipOut::Text(t) => {
+                    if clip_out.send(encode_msg(&SessionMsg::Clipboard(t))).await.is_err() {
+                        break;
+                    }
+                }
+                ClipOut::Files(paths) if files_ok => {
+                    crate::clipboard::send_files(&clip_out, paths, &mut |p| match p {
+                        ClipProgress::Sending { count, bytes } => emit(HostEvent::ClipboardFilesSending { count, bytes }),
+                        ClipProgress::Sent { count } => emit(HostEvent::ClipboardFilesSent { count }),
+                        ClipProgress::Notice(n) => emit(HostEvent::Notice(n)),
+                    })
+                    .await;
+                }
+                ClipOut::Files(_) => {}
+                ClipOut::Notice(n) => emit(HostEvent::Notice(n)),
             }
         }
     });
 
+    // Acesso de suporte (SSH por túnel).
+    let mut support = HostSupport::new();
+    let (sup_tx, mut sup_rx) = mpsc::channel::<SupportDone>(2);
+
     // Receive loop.
-    let mut incoming: Option<IncomingFile> = None;
+    let mut incoming = IncomingSet::new();
     let mut area = area0;
     let mut blocked = false;
     // The cancel sender lives in the HostSessionHandle; if nobody kept it, the
@@ -605,6 +661,16 @@ where
             _ = &mut writer => {
                 info!(peer = %peer.name, "send side closed; ending session");
                 break Ok(());
+            }
+            Some(done) = sup_rx.recv() => {
+                support.on_done(done.ok);
+                if done.ok {
+                    opts.emit(HostEvent::SupportActive { peer: peer.clone(), active: true });
+                }
+                let _ = out_tx
+                    .send(encode_msg(&SessionMsg::SupportReply { ok: done.ok, user: done.user, error: done.error }))
+                    .await;
+                continue;
             }
             r = cancel_rx.changed(), if cancel_alive => {
                 match r {
@@ -686,41 +752,64 @@ where
                 let _ = out_tx.send(encode_msg(&SessionMsg::Pong)).await;
             }
             SessionMsg::FileOffer { id, name, size } => {
-                if permissions.file_transfer {
-                    incoming = Some(IncomingFile::new(id, sanitize(&name), size));
+                let refused = if !permissions.file_transfer {
+                    Some("file transfer not permitted".to_string())
                 } else {
-                    let _ = out_tx
-                        .send(encode_msg(&SessionMsg::FileCancel { id, reason: "file transfer not permitted".into() }))
-                        .await;
+                    incoming.offer(id, &name, size).err().map(|e| e.to_string())
+                };
+                if let Some(reason) = refused {
+                    let _ = out_tx.send(encode_msg(&SessionMsg::FileCancel { id, reason })).await;
                 }
             }
             SessionMsg::FileChunk { id, offset, data } => {
-                if let Some(f) = &mut incoming {
-                    if f.id == id {
-                        if let Err(e) = f.push(offset, &data) {
-                            warn!(error = %e, "bad file chunk");
-                            incoming = None;
+                if let Err(e) = incoming.chunk(id, offset, &data) {
+                    warn!(error = %e, "bad file chunk");
+                }
+            }
+            SessionMsg::FileCancel { id, .. } => incoming.cancel(id),
+            SessionMsg::FileDone { id } => match incoming.finish(id, &opts.download_dir).await {
+                Some(Ok(path)) => {
+                    info!(?path, "received file");
+                    opts.emit(HostEvent::FileReceived { path });
+                }
+                Some(Err(e)) => warn!(error = %e, "receiving file failed"),
+                None => {}
+            },
+            SessionMsg::ClipboardFiles { ids } => {
+                if files_ok {
+                    let staged = stage_clip_files(&mut incoming, &ids, &opts.clip_dir).await;
+                    if !staged.is_empty() {
+                        let count = staged.len();
+                        if let Some(c) = &clipboard {
+                            c.set_files(staged);
                         }
+                        opts.emit(HostEvent::ClipboardFilesReceived { count });
                     }
                 }
             }
-            SessionMsg::FileDone { .. } => {
-                if let Some(f) = incoming.take() {
-                    let name = f.name.clone();
-                    match f.finish() {
-                        Ok(data) => {
-                            let path = opts.download_dir.join(&name);
-                            if let Err(e) = tokio::fs::write(&path, &data).await {
-                                warn!(error = %e, ?path, "writing received file failed");
-                            } else {
-                                info!(?path, "received file");
-                                opts.emit(HostEvent::FileReceived { path });
-                            }
-                        }
-                        Err(e) => warn!(error = %e, "incomplete file"),
-                    }
+            SessionMsg::SupportRequest { pubkey } => {
+                if support.busy() {
+                    let reply = SessionMsg::SupportReply { ok: false, user: String::new(), error: Some("já existe um acesso de suporte nesta sessão".into()) };
+                    let _ = out_tx.send(encode_msg(&reply)).await;
+                } else {
+                    support.request(
+                        peer.clone(),
+                        pubkey,
+                        opts.support_policy,
+                        opts.support_approver.clone(),
+                        opts.support_skip_provision,
+                        sup_tx.clone(),
+                    );
                 }
             }
+            SessionMsg::SupportStop => {
+                if support.stop().await {
+                    opts.emit(HostEvent::SupportActive { peer: peer.clone(), active: false });
+                }
+            }
+            SessionMsg::TunnelOpen { id } => support.tunnel_open(id, &opts.support_target, &out_tx).await,
+            SessionMsg::TunnelData { id, data } => support.tunnel_data(id, data, &out_tx).await,
+            SessionMsg::TunnelClose { id } => support.tunnel_close(id),
             _ => {}
         }
     };
@@ -733,6 +822,11 @@ where
         } else {
             info!(peer = %peer.name, "entrada local desbloqueada (fim da sessão)");
         }
+    }
+    // O acesso de suporte nunca sobrevive à sessão: fecha túneis, remove a chave e
+    // devolve o sshd ao estado anterior (também no cancelamento, via Drop).
+    if support.stop().await {
+        opts.emit(HostEvent::SupportActive { peer: peer.clone(), active: false });
     }
     drop(input);
     capturer.abort();
@@ -809,12 +903,4 @@ impl VideoEncoder {
             }
         }
     }
-}
-
-/// Strip any path components from a peer-supplied file name.
-fn sanitize(name: &str) -> String {
-    std::path::Path::new(name)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download.bin".to_string())
 }

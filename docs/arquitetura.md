@@ -149,7 +149,7 @@ Em não-Windows o laço só reporta "pronto para conectar" (servir a própria te
 - Se o lançamento do worker falhar **3 vezes seguidas**, o serviço cai para **hospedar no próprio processo**
   (sessão 0, `run_in_process`) — o que dificilmente captura a tela do usuário.
 - O worker guarda tudo em `C:\ProgramData\elo` (`node.key`, `host.key`, `config.json`, `ipc.token`,
-  `logs\`, `recebidos\`) e **relê `config.json` a cada conexão**; mudanças feitas na GUI valem sem reiniciar.
+  `logs\`) e **relê `config.json` a cada conexão**; mudanças feitas na GUI valem sem reiniciar.
   A senha de sessão do worker é **vazia** (não há senha aleatória no serviço): só entram quem tem a senha
   fixa (e `otp` desligado), dispositivos pareados, acesso aberto, ou quem for aprovado na GUI.
 - **Instalação** (`--install-service`, elevado): copia `node.key`, `host.key`, `config.json` do usuário para
@@ -192,4 +192,4 @@ escrita acontecem de verdade em paralelo sem travar no socket.
 | idem | `host.key` | chave Noise do host: privada(32) ‖ pública(32) |
 | idem | `config.json` | configuração (ver [acesso-nao-supervisionado.md](acesso-nao-supervisionado.md)) |
 | idem | `logs\elo-AAAA-MM-DD.log` | logs diários (14 dias) |
-| `C:\ProgramData\elo\` | `node.key`, `host.key`, `config.json`, `ipc.token`, `logs\`, `recebidos\` | estado do serviço/worker |
+| `C:\ProgramData\elo\` | `node.key`, `host.key`, `config.json`, `ipc.token`, `logs\` (arquivos recebidos vão para a pasta Downloads do usuário do console) | estado do serviço/worker |

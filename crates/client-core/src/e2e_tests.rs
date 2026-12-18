@@ -472,3 +472,205 @@ mod access {
         assert!(gone, "close() must end the session");
     }
 }
+
+mod files_and_support {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use elo_protocol::Permissions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use crate::controller::{connect_on_opts, ConnectOptions, ControllerEvent, ControllerHandle};
+    use crate::host::{serve_host_opts, HostEvent, HostOptions};
+    use crate::support::SupportPolicy;
+    use crate::{MockCapture, RecordingInput};
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbcdefghijklmnopqrstuvwxyz0123456789 teste@elo";
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("elo-e2e-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    async fn session(opts: HostOptions, dl: std::path::PathBuf) -> (ControllerHandle, tokio::sync::mpsc::Receiver<ControllerEvent>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kp = elo_session::generate_keypair().unwrap();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let _ = serve_host_opts(s, &kp, opts, || Ok((MockCapture::new(64, 48), RecordingInput::default()))).await;
+        });
+        let ckp = elo_session::generate_keypair().unwrap();
+        let s = TcpStream::connect(addr).await.unwrap();
+        let o = ConnectOptions { name: Some("Teste".into()), ..Default::default() };
+        tokio::time::timeout(Duration::from_secs(10), connect_on_opts(s, &ckp, "", dl, o)).await.unwrap().unwrap()
+    }
+
+    fn open_host(dir: std::path::PathBuf) -> HostOptions {
+        let mut o = HostOptions::with_password("", Permissions::FULL, 15, dir);
+        o.open_access = true;
+        o
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_files_arrive_intact_and_never_overwrite() {
+        let dir = tmpdir("par");
+        let (handle, _ev) = session(open_host(dir.clone()), dir.clone()).await;
+        let a: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let b: Vec<u8> = (0..250_000u32).map(|i| (i % 241) as u8).collect();
+        let c = b"mesmo nome".to_vec();
+        let (h1, h2, h3, h4) = (handle.clone(), handle.clone(), handle.clone(), handle.clone());
+        let (a2, b2, c2, c3) = (a.clone(), b.clone(), c.clone(), c.clone());
+        let t = vec![
+            tokio::spawn(async move { h1.send_file(1, "a.bin", &a2).await.unwrap() }),
+            tokio::spawn(async move { h2.send_file(2, "b.bin", &b2).await.unwrap() }),
+            tokio::spawn(async move { h3.send_file(3, "x.txt", &c2).await.unwrap() }),
+            tokio::spawn(async move { h4.send_file(4, "x.txt", &c3).await.unwrap() }),
+        ];
+        for j in t {
+            j.await.unwrap();
+        }
+        for _ in 0..100 {
+            if dir.join("x (1).txt").exists() && std::fs::read(dir.join("b.bin")).map(|v| v.len()).unwrap_or(0) == b.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b);
+        assert_eq!(std::fs::read(dir.join("x.txt")).unwrap(), c);
+        assert_eq!(std::fs::read(dir.join("x (1).txt")).unwrap(), c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clipboard_files_are_moved_to_clip_dir_with_original_names() {
+        let dir = tmpdir("clip");
+        let src = dir.join("origem");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("foto.txt"), b"conteudo").unwrap();
+        let host_dir = dir.join("host");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::write(host_dir.join("foto.txt"), b"ja existe").unwrap();
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = events.clone();
+        let mut o = open_host(host_dir.clone());
+        o.on_event = Some(Arc::new(move |e| {
+            if let HostEvent::ClipboardFilesReceived { count } = e {
+                ev2.lock().unwrap().push(format!("recebidos {count}"));
+            }
+        }));
+        let clip_dir = o.clip_dir.clone();
+        let (handle, _ev) = session(o, dir.clone()).await;
+        let out = handle.outbound_for_test();
+        let mut seen = Vec::new();
+        crate::clipboard::send_files(&out, vec![src.join("foto.txt"), src.clone()], &mut |p| seen.push(format!("{p:?}"))).await;
+        assert!(seen.iter().any(|s| s.contains("Sent")), "{seen:?}");
+        assert!(seen.iter().any(|s| s.contains("Notice")), "pasta deveria gerar aviso: {seen:?}");
+        for _ in 0..100 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(events.lock().unwrap().as_slice(), ["recebidos 1"]);
+        // O arquivo foi para clip_dir/<timestamp>/foto.txt e saiu de Downloads.
+        let sub = std::fs::read_dir(&clip_dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(sub.join("foto.txt")).unwrap(), b"conteudo");
+        assert_eq!(std::fs::read(host_dir.join("foto.txt")).unwrap(), b"ja existe");
+        assert!(!host_dir.join("foto (1).txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn support_tunnel_echoes_and_is_gated() {
+        // Servidor de eco no lugar do sshd.
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let dir = tmpdir("sup");
+        let mut o = open_host(dir.clone());
+        o.support_policy = SupportPolicy::Allow;
+        o.support_skip_provision = true;
+        o.support_target = echo_addr.to_string();
+        let active = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let a2 = active.clone();
+        o.on_event = Some(Arc::new(move |e| {
+            if let HostEvent::SupportActive { active, .. } = e {
+                a2.lock().unwrap().push(active);
+            }
+        }));
+        let (handle, mut ev) = session(o, dir.clone()).await;
+        // Consome os eventos (senão os frames enchem o canal e travam o leitor).
+        let ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let p2 = ports.clone();
+        tokio::spawn(async move {
+            while let Some(e) = ev.recv().await {
+                if let ControllerEvent::SupportState { active: true, port, .. } = e {
+                    p2.lock().unwrap().push(port);
+                }
+            }
+        });
+
+        // Sem pedido, o listener não sobe.
+        assert!(handle.support_listen("127.0.0.1:0".parse().unwrap()).await.is_err());
+        assert!(handle.support_request("lixo").await.is_err());
+        let user = handle.support_request(KEY).await.unwrap();
+        assert_eq!(user, "teste");
+        assert!(handle.support_listen("0.0.0.0:0".parse().unwrap()).await.is_err());
+        let addr = handle.support_listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let big: Vec<u8> = (0..100_000u32).map(|i| (i % 253) as u8).collect();
+        c1.write_all(&big).await.unwrap();
+        c2.write_all(b"ola").await.unwrap();
+        let mut got2 = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(5), c2.read_exact(&mut got2)).await.unwrap().unwrap();
+        assert_eq!(&got2, b"ola");
+        let mut got1 = vec![0u8; big.len()];
+        tokio::time::timeout(Duration::from_secs(5), c1.read_exact(&mut got1)).await.unwrap().unwrap();
+        assert_eq!(got1, big);
+
+        assert!(ports.lock().unwrap().contains(&addr.port()));
+
+        handle.support_stop().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(active.lock().unwrap().as_slice(), [true, false]);
+        // Listener parou.
+        assert!(TcpStream::connect(addr).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn support_is_refused_by_default_policy() {
+        let dir = tmpdir("supno");
+        let mut o = open_host(dir.clone());
+        o.support_skip_provision = true; // política padrão (Ask) sem approver: nega
+        let (handle, _ev) = session(o, dir.clone()).await;
+        let err = handle.support_request(KEY).await.unwrap_err().to_string();
+        assert!(err.contains("não foi autorizado"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

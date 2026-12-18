@@ -30,22 +30,35 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub type Available = Arc<Mutex<Option<Release>>>;
 
 /// Consulta agora e depois a cada 6 h; repinta a tela quando acha algo.
-pub fn spawn_checker(rt: &tokio::runtime::Runtime, ctx: egui::Context) -> Available {
+/// `enabled` é lido a cada ciclo: com "Procurar atualizações automaticamente"
+/// desligado, nada é enviado ao GitHub (ligar de novo vale em até 30 s).
+/// `on_found` roda a cada verificação que encontra versão mais nova.
+pub fn spawn_checker(
+    rt: &tokio::runtime::Runtime,
+    ctx: egui::Context,
+    enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    on_found: Arc<dyn Fn() + Send + Sync>,
+) -> Available {
     let slot: Available = Arc::new(Mutex::new(None));
     let out = slot.clone();
     cleanup_old_downloads();
     rt.spawn(async move {
+        let mut last: Option<std::time::Instant> = None;
         loop {
-            match update::check(env!("CARGO_PKG_VERSION"), ASSET_SUFFIX).await {
-                Ok(Some(r)) => {
-                    tracing::info!(versao = %r.version, "atualização disponível");
-                    *out.lock().unwrap() = Some(r);
-                    ctx.request_repaint();
+            if enabled() && last.map_or(true, |t| t.elapsed() >= CHECK_EVERY) {
+                last = Some(std::time::Instant::now());
+                match update::check(env!("CARGO_PKG_VERSION"), ASSET_SUFFIX).await {
+                    Ok(Some(r)) => {
+                        tracing::info!(versao = %r.version, "atualização disponível");
+                        *out.lock().unwrap() = Some(r);
+                        on_found();
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::info!(error = %e, "não foi possível verificar atualizações"),
                 }
-                Ok(None) => {}
-                Err(e) => tracing::info!(error = %e, "não foi possível verificar atualizações"),
             }
-            tokio::time::sleep(CHECK_EVERY).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
     slot

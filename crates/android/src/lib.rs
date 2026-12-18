@@ -210,6 +210,7 @@ impl Elo {
             name: if name.is_empty() { Some("Android".into()) } else { Some(name) },
             totp_code: totp_code.filter(|c| !c.trim().is_empty()),
             raw_media: true,
+            clip_dir: None,
         };
         let target = target.trim().to_string();
         let download_dir = PathBuf::from(download_dir);
@@ -395,6 +396,12 @@ impl Session {
                     ControllerEvent::Chat(t) => listener.on_chat(t),
                     ControllerEvent::InputBlocked { on, error } => listener.on_input_blocked(on, error),
                     ControllerEvent::FileReceived { path } => listener.on_file_received(path.to_string_lossy().into_owned()),
+                    // Colar arquivos/suporte SSH não se aplicam ao app Android.
+                    ControllerEvent::ClipboardFilesSending { .. }
+                    | ControllerEvent::ClipboardFilesSent { .. }
+                    | ControllerEvent::ClipboardFilesReceived { .. }
+                    | ControllerEvent::Notice(_)
+                    | ControllerEvent::SupportState { .. } => {}
                     ControllerEvent::Disconnected => {
                         tracing::info!("sessão encerrada");
                         listener.on_disconnected();

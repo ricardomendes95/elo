@@ -126,6 +126,28 @@ pub struct Config {
     /// dispensado pelo usuário; quando true, não aparece mais.
     #[serde(default)]
     pub defender_hidden: bool,
+
+    // ---- suporte e privacidade ----
+    /// Acesso de suporte por SSH pedido por quem controla este computador:
+    /// "off" (sempre nega), "ask" (pergunta; padrão) ou "allow" (aceita).
+    #[serde(default = "default_support_policy")]
+    pub support_policy: String,
+    /// Consulta as releases do GitHub para avisar sobre versões novas.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// Usa o servidor de ID curto (registra este computador e resolve IDs).
+    #[serde(default = "yes")]
+    pub use_directory: bool,
+    /// O aviso de privacidade da primeira execução já foi mostrado.
+    #[serde(default)]
+    pub privacy_seen: bool,
+    /// Última versão cujas novidades já foram mostradas (vazio = primeira execução).
+    #[serde(default)]
+    pub last_seen_version: String,
+}
+
+fn default_support_policy() -> String {
+    "ask".to_string()
 }
 
 fn default_theme() -> String {
@@ -227,6 +249,16 @@ impl Config {
         if d.is_empty() { default_directory() } else { d.to_string() }
     }
 
+    /// A política de suporte em vigor (valor desconhecido = perguntar).
+    pub fn support_policy(&self) -> elo_client_core::support::SupportPolicy {
+        use elo_client_core::support::SupportPolicy;
+        match self.support_policy.as_str() {
+            "off" => SupportPolicy::Disabled,
+            "allow" => SupportPolicy::Allow,
+            _ => SupportPolicy::Ask,
+        }
+    }
+
     pub fn is_trusted(&self, fingerprint: &str) -> bool {
         self.trusted.iter().any(|t| t.fingerprint.eq_ignore_ascii_case(fingerprint))
     }
@@ -274,6 +306,21 @@ mod tests {
         assert!(!c.open_access);
         assert!(c.allow_requests && c.allow_control && c.show_pointer && c.keep_awake);
         assert_eq!(c.theme, "dark");
+        assert_eq!(c.support_policy, "ask");
+        assert!(c.check_updates && c.use_directory && !c.privacy_seen);
+    }
+
+    #[test]
+    fn support_policy_mapping() {
+        use elo_client_core::support::SupportPolicy;
+        let mut c = Config::default();
+        assert_eq!(c.support_policy(), SupportPolicy::Ask);
+        c.support_policy = "off".into();
+        assert_eq!(c.support_policy(), SupportPolicy::Disabled);
+        c.support_policy = "allow".into();
+        assert_eq!(c.support_policy(), SupportPolicy::Allow);
+        c.support_policy = "lixo".into();
+        assert_eq!(c.support_policy(), SupportPolicy::Ask);
     }
 
     #[test]

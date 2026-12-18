@@ -253,6 +253,12 @@ async fn run_controller_mode(opts: HashMap<String, String>) -> Result<()> {
             ControllerEvent::FileReceived { path } => println!("received file: {}", path.display()),
             // Only with `ConnectOptions::raw_media` (not used by the CLI).
             ControllerEvent::FrameH264 { .. } | ControllerEvent::Audio { .. } | ControllerEvent::Clipboard(_) => {}
+            ControllerEvent::Notice(text) => println!("[aviso] {text}"),
+            ControllerEvent::ClipboardFilesReceived { count } => println!("[{count} arquivo(s) colados na área de transferência]"),
+            ControllerEvent::InputBlocked { .. }
+            | ControllerEvent::ClipboardFilesSending { .. }
+            | ControllerEvent::ClipboardFilesSent { .. }
+            | ControllerEvent::SupportState { .. } => {}
             ControllerEvent::Disconnected => {
                 println!("session ended.");
                 break;

@@ -14,6 +14,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod changelog;
 mod config;
 mod defender;
 mod events;
@@ -31,10 +32,12 @@ mod service;
 mod theme;
 mod tray;
 mod update;
+mod userdirs;
 mod ui_home;
 mod ui_manual;
 mod ui_session;
 mod ui_settings;
+mod ui_support;
 mod watchdog;
 mod worker;
 
@@ -57,7 +60,7 @@ use elo_client_core::HostLink;
 use config::{Config, TrustedDevice};
 use events::{HostCtl, UiEvent};
 use hostrun::{HostRun, HostSettings, DIRECT_PORT};
-use theme::{palette, Palette};
+use theme::{palette, toggle_row, Palette};
 use ui_session::Session;
 
 type ConnectResult = Result<(ControllerHandle, mpsc::Receiver<ControllerEvent>, String), String>;
@@ -319,6 +322,11 @@ fn local_ip() -> String {
 /// Today as YYYY-MM-DD (local time is not needed here).
 fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    civil_date(secs)
+}
+
+/// Data UTC (YYYY-MM-DD) de um instante em segundos desde 1970.
+pub fn civil_date(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -330,6 +338,16 @@ fn today() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Tamanho legível ("12,3 MB").
+pub fn format_size(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1.0 {
+        format!("{mb:.1} MB").replace('.', ",")
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
+    }
 }
 
 /// Group a hex fingerprint for reading: "a1b2 c3d4 e5f6 …".
@@ -463,6 +481,16 @@ pub struct App {
     ui_tx: smpsc::Sender<UiEvent>,
     ui_rx: smpsc::Receiver<UiEvent>,
     pub approvals: VecDeque<PendingApproval>,
+    /// Pedidos de acesso de suporte (SSH) aguardando resposta.
+    pub support_approvals: VecDeque<PendingApproval>,
+    /// Modal "Nova versão disponível" aberto (volta a cada abertura e a cada verificação).
+    pub update_modal: bool,
+    /// A verificação achou versão nova (ligado pela thread do checker).
+    update_ping: Arc<AtomicBool>,
+    /// Texto das novidades da versão atual, a mostrar uma vez após atualizar.
+    pub whats_new: Option<String>,
+    /// Nome de quem está com acesso de suporte (SSH) ativo neste computador.
+    pub host_support: Option<String>,
     pub host_session: Option<HostSessionUi>,
     pub pointer: Option<PointerState>,
     /// (texto, quando surgiu, é erro?)
@@ -549,7 +577,13 @@ pub struct App {
 
 impl App {
     fn new(egui_ctx: &egui::Context) -> Self {
+        // config.json já existia sem `last_seen_version`: é atualização de uma versão
+        // anterior à 0.3.11 (não primeira instalação), então as Novidades devem aparecer.
+        let upgraded = crate::config::config_dir().join("config.json").exists();
         let mut config = Config::load();
+        if upgraded && config.last_seen_version.is_empty() {
+            config.last_seen_version = "0.0.0".to_string();
+        }
         if config.short_id.len() != 9 {
             use rand::Rng;
             let mut rng = rand::thread_rng();
@@ -637,6 +671,11 @@ impl App {
             ui_tx,
             ui_rx,
             approvals: VecDeque::new(),
+            support_approvals: VecDeque::new(),
+            update_modal: false,
+            update_ping: Arc::new(AtomicBool::new(false)),
+            whats_new: None,
+            host_support: None,
             host_session: None,
             pointer: None,
             toasts: Vec::new(),
@@ -678,7 +717,20 @@ impl App {
             always_on_top: false,
             update_available: Arc::new(Mutex::new(None)),
         };
-        app.update_available = update::spawn_checker(&app.rt, egui_ctx.clone());
+        let live = app.live.clone();
+        let ping = app.update_ping.clone();
+        let tray_hwnd = app.tray.as_ref().map_or(0, |t| t.hwnd());
+        let main_hwnd = app.main_hwnd.clone();
+        let on_found: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            ping.store(true, Ordering::SeqCst);
+            let hwnd = main_hwnd.load(Ordering::SeqCst);
+            // Janela escondida na bandeja: balão (e janela à frente) para o modal ser visto.
+            if !tray::main_window_visible(hwnd) {
+                tray::alert(tray_hwnd, hwnd, "Elo", "Nova versão do Elo disponível");
+            }
+        });
+        app.update_available = update::spawn_checker(&app.rt, egui_ctx.clone(), Arc::new(move || live.lock().unwrap().check_updates), on_found);
+        app.init_whats_new();
         app
     }
 
@@ -845,12 +897,14 @@ impl App {
                 // O serviço também registra (idempotente); a GUI registra para exibir o número.
                 let _g = self.rt.enter();
                 let my_node = self.my_node.clone();
+                let live = self.live.clone();
                 hostrun::spawn_directory(
                     self.config.directory_url(),
                     self.config.short_id.clone(),
                     Arc::new(move || my_node.lock().unwrap().clone()),
                     Some(self.short_state.clone()),
                     None,
+                    Arc::new(move || live.lock().unwrap().use_directory),
                 );
             }
             self.rt.spawn(async move {
@@ -866,6 +920,7 @@ impl App {
             }
             self.spawn_watchdog();
             let attention = self.attention.clone();
+            let attention_support = self.attention.clone();
             let host_busy = self.host_busy.clone();
             let my_node = self.my_node.clone();
             let keypair = hostrun::load_or_create_keypair(&config::config_dir());
@@ -889,7 +944,15 @@ impl App {
                 *my_node.lock().unwrap() = node.id();
                 *node_slot.lock().unwrap() = Some(node.clone());
                 let nid = node.id();
-                hostrun::spawn_directory(directory, short, Arc::new(move || nid.clone()), Some(short_state.clone()), None);
+                let live_dir = live.clone();
+                hostrun::spawn_directory(
+                    directory,
+                    short,
+                    Arc::new(move || nid.clone()),
+                    Some(short_state.clone()),
+                    None,
+                    Arc::new(move || live_dir.lock().unwrap().use_directory),
+                );
 
                 let live2 = live.clone();
                 let pw2 = pw.clone();
@@ -916,6 +979,25 @@ impl App {
                         power::unless_locked(async move { orx.await.unwrap_or(false) }).await
                     })
                 });
+                let tx = ui_tx.clone();
+                let attention2 = attention_support.clone();
+                let support_approver: ApproveFn = Arc::new(move |peer| {
+                    let tx = tx.clone();
+                    let attention = attention2.clone();
+                    Box::pin(async move {
+                        if power::session_locked() {
+                            tracing::info!(peer = %peer.name, "pedido de suporte recusado: sessão bloqueada");
+                            return false;
+                        }
+                        let (otx, orx) = tokio::sync::oneshot::channel();
+                        let name = peer.name.clone();
+                        if tx.send(UiEvent::SupportApproval { name: peer.name, fp: peer.fingerprint, reply: otx }).is_err() {
+                            return false;
+                        }
+                        attention(&name);
+                        power::unless_locked(async move { orx.await.unwrap_or(false) }).await
+                    })
+                });
                 let tx = std::sync::Mutex::new(ui_tx.clone());
                 let on_event: EventFn = Arc::new(move |ev| {
                     match &ev {
@@ -934,9 +1016,10 @@ impl App {
                 hostrun::run(HostRun {
                     node,
                     keypair,
-                    download_dir: download_dir(),
+                    download_dir: Arc::new(userdirs::console_downloads_dir),
                     settings,
                     approver,
+                    support_approver,
                     on_event,
                     status,
                     online_text: online,
@@ -1084,7 +1167,7 @@ impl App {
                             t.push((r.address.clone(), r.lan));
                         }
                     }
-                    (t, c.directory_url())
+                    (t, if c.use_directory { c.directory_url() } else { String::new() })
                 };
                 let n = node.lock().unwrap().clone();
                 for (address, lan) in targets {
@@ -1105,6 +1188,9 @@ impl App {
                             } else {
                                 elo_client_core::rendezvous::resolve_directory(&dir, &digits).await.is_ok()
                             }
+                        } else if digits.len() == 9 && dir.trim().is_empty() {
+                            // ID curto desligado: não há como resolver o número.
+                            false
                         } else if let Some(n) = &n {
                             n.ping(&address, Duration::from_secs(8)).await
                         } else {
@@ -1130,7 +1216,12 @@ impl App {
         };
         let password = self.remote_password.clone();
         let name = if self.config.display_name.trim().is_empty() { config::current_username() } else { self.config.display_name.clone() };
-        let opts = ConnectOptions { name: Some(name), totp_code: code, ..Default::default() };
+        let opts = ConnectOptions {
+            name: Some(name),
+            totp_code: code,
+            clip_dir: Some(userdirs::clip_dir_for(&download_dir())),
+            ..Default::default()
+        };
         let target = self.remote_addr.trim().to_string();
         let (tx, rx) = smpsc::channel::<ConnectResult>();
         tracing::info!(%target, lan = self.mode_lan, "conectando");
@@ -1152,6 +1243,7 @@ impl App {
                 return;
             };
             let directory = self.config.directory_url();
+            let use_directory = self.config.use_directory;
             *self.resolved_node.lock().unwrap() = None;
             let resolved_slot = self.resolved_node.clone();
             // Último node id visto para este ID curto (favoritos/recentes) e
@@ -1172,6 +1264,9 @@ impl App {
                 let res = async {
                     let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
                     let node_id = if digits.len() == 9 && target.len() <= 11 {
+                        if !use_directory {
+                            return Err("O servidor de ID curto está desligado. Use o endereço Elo completo, o IP (rede local) ou ligue o ID curto em Configurações → Conexão.".to_string());
+                        }
                         let r = if elo_client_core::shortid::is_http(&directory) {
                             elo_client_core::shortid::resolve(&directory, &digits).await
                         } else {
@@ -1325,7 +1420,27 @@ impl App {
                         s.chat_open = true;
                     }
                 }
-                UiEvent::File { path } => self.toast(format!("Arquivo recebido: {}", path.display())),
+                UiEvent::File { path } => {
+                    // Arquivos colados (Ctrl+V) chegam primeiro como arquivo comum e
+                    // são movidos logo depois: só o nome é confiável.
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
+                    self.toast(format!("Arquivo recebido: {name} (pasta Downloads)"));
+                }
+                UiEvent::SupportApproval { name, fp, reply } => {
+                    self.approval_arrived = true;
+                    self.support_approvals.push_back(PendingApproval { name, fp, reply: Some(reply), trust: false });
+                }
+                UiEvent::ClipSending { count, bytes } => {
+                    self.toast(format!("Copiando {count} arquivo(s) para o outro computador… ({})", format_size(bytes)));
+                }
+                UiEvent::ClipSent { count } => self.toast(format!("{count} arquivo(s) prontos: dê Ctrl+V no outro computador.")),
+                UiEvent::ClipReceived { count } => {
+                    self.toast(format!("Pronto: {count} arquivo(s) na área de transferência — use Ctrl+V onde quiser colar."));
+                }
+                UiEvent::Notice { text } => self.toast(text),
+                UiEvent::SupportActive { name, active } => {
+                    self.host_support = active.then_some(name);
+                }
             }
         }
     }
@@ -1408,6 +1523,183 @@ impl App {
             if let Some(r) = req.reply.take() {
                 let _ = r.send(allow);
             }
+        }
+    }
+
+    /// Pedido de acesso de suporte por terminal (SSH) de quem está conectado.
+    fn support_modal(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+        let Some(req) = self.support_approvals.front() else { return };
+        let mut decision: Option<bool> = None;
+        modal(ctx, &pal, "support-approval", |ui| {
+            ui.horizontal(|ui| {
+                theme::avatar(ui, &pal, &req.name, 40.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Acesso de suporte (SSH)").size(18.0).strong().color(pal.text));
+                    ui.label(
+                        egui::RichText::new(format!("{} pede acesso de suporte por terminal (SSH) a este computador até o fim da sessão.", req.name))
+                            .color(pal.muted),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(format!("Dispositivo: {}", short_fp(&req.fp))).monospace().small().color(pal.muted));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Negar").min_size(egui::vec2(100.0, 34.0))).clicked() {
+                    decision = Some(false);
+                }
+                if theme::primary_button(ui, &pal, "  Permitir  ").clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+        if let Some(allow) = decision {
+            let mut req = self.support_approvals.pop_front().unwrap();
+            tracing::info!(peer = %req.name, allow, "pedido de acesso de suporte respondido");
+            self.toast(if allow { format!("Acesso de suporte permitido a {}.", req.name) } else { format!("Acesso de suporte negado a {}.", req.name) });
+            if let Some(r) = req.reply.take() {
+                let _ = r.send(allow);
+            }
+        }
+    }
+
+    /// Decide se mostra "Novidades": só quando a versão subiu desde a última vista.
+    fn init_whats_new(&mut self) {
+        let running = env!("CARGO_PKG_VERSION");
+        let last = self.config.last_seen_version.clone();
+        if last == running {
+            return;
+        }
+        // Primeira instalação (ou versão que não sobe): só grava, sem mostrar.
+        if !last.is_empty() && elo_client_core::update::is_newer(running, &last) {
+            self.whats_new = changelog::current_notes();
+        }
+        if self.whats_new.is_none() {
+            self.mark_version_seen();
+        }
+    }
+
+    fn mark_version_seen(&mut self) {
+        let mut cfg = self.config.clone();
+        cfg.last_seen_version = env!("CARGO_PKG_VERSION").to_string();
+        self.draft.last_seen_version = cfg.last_seen_version.clone();
+        self.save_config(cfg);
+    }
+
+    /// "Nova versão do Elo disponível": notas do release; só atualiza com o clique.
+    fn update_modal(&mut self, ctx: &egui::Context) {
+        if self.update_ping.swap(false, Ordering::SeqCst) && self.config.check_updates {
+            self.update_modal = true;
+        }
+        if !self.update_modal {
+            return;
+        }
+        let release = self.update_available.lock().unwrap().clone();
+        let Some(release) = release.filter(|_| self.config.check_updates) else {
+            self.update_modal = false;
+            return;
+        };
+        // Aviso de privacidade e novidades vêm antes; o modal espera.
+        if !self.config.privacy_seen || self.whats_new.is_some() {
+            return;
+        }
+        let pal = self.pal;
+        let updating = self.is_busy("update");
+        let (mut now, mut later) = (false, false);
+        modal(ctx, &pal, "update-available", |ui| {
+            ui.label(egui::RichText::new(format!("Nova versão do Elo disponível: {}", release.version)).size(18.0).strong().color(pal.text));
+            ui.label(egui::RichText::new(format!("Você está usando a versão {}.", env!("CARGO_PKG_VERSION"))).small().color(pal.muted));
+            ui.add_space(8.0);
+            let notes = changelog::plain(&release.notes);
+            if !notes.is_empty() {
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new(notes).color(pal.text));
+                });
+                ui.add_space(8.0);
+            }
+            ui.horizontal(|ui| {
+                if theme::action_button(ui, &pal, updating, true, "  Atualizar agora  ", "Baixando atualização…").clicked() {
+                    now = true;
+                }
+                if ui.add_enabled(!updating, egui::Button::new("Depois").min_size(egui::vec2(90.0, 34.0))).clicked() {
+                    later = true;
+                }
+            });
+        });
+        if now {
+            ui_home::start_update(self, ctx, release);
+        }
+        if later {
+            self.update_modal = false;
+        }
+    }
+
+    /// Novidades da versão, na primeira abertura após atualizar.
+    fn whats_new_modal(&mut self, ctx: &egui::Context) {
+        if !self.config.privacy_seen {
+            return;
+        }
+        let Some(text) = self.whats_new.clone() else { return };
+        let pal = self.pal;
+        let mut done = false;
+        modal(ctx, &pal, "whats-new", |ui| {
+            ui.label(egui::RichText::new(format!("Novidades da versão {}", env!("CARGO_PKG_VERSION"))).size(18.0).strong().color(pal.text));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                ui.label(egui::RichText::new(text).color(pal.text));
+            });
+            ui.add_space(10.0);
+            if theme::primary_button(ui, &pal, "  Entendi  ").clicked() {
+                done = true;
+            }
+        });
+        if done {
+            self.whats_new = None;
+            self.mark_version_seen();
+        }
+    }
+
+    /// Aviso de privacidade da primeira execução.
+    fn privacy_modal(&mut self, ctx: &egui::Context) {
+        if self.config.privacy_seen {
+            return;
+        }
+        let pal = self.pal;
+        let mut done = false;
+        modal(ctx, &pal, "privacy", |ui| {
+            ui.label(egui::RichText::new("Sua privacidade").size(18.0).strong().color(pal.text));
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "A tela, o áudio, o teclado, a área de transferência, o chat e os arquivos de uma sessão só vão para o computador                      que você escolheu, cifrados de ponta a ponta. Fora isso, o Elo se comunica com:",
+                )
+                .color(pal.muted),
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("• Servidor de ID curto: um identificador do dispositivo (hash) e o endereço Elo, para traduzir o número de 9 dígitos.").color(pal.text));
+            ui.label(egui::RichText::new("• Relays públicos (iroh): pacotes já cifrados, como reserva quando a conexão direta não é possível.").color(pal.text));
+            ui.label(egui::RichText::new("• GitHub: uma consulta da versão mais recente (o GitHub vê o seu IP).").color(pal.text));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Não há telemetria nem envio de dados a terceiros. Você pode desligar abaixo a consulta de atualizações e o servidor de ID curto.").small().color(pal.muted));
+            ui.add_space(10.0);
+            toggle_row(ui, &pal, "Procurar atualizações automaticamente", "Consulta o GitHub ao abrir e a cada 6 horas.", &mut self.draft.check_updates);
+            ui.add_space(4.0);
+            toggle_row(ui, &pal, "Usar o servidor de ID curto", "Sem ele, só funcionam o endereço Elo completo e a rede local.", &mut self.draft.use_directory);
+            ui.add_space(8.0);
+            ui.hyperlink_to("Política de privacidade completa", "https://github.com/ricardomendes95/elo/blob/main/PRIVACY.md");
+            ui.add_space(12.0);
+            if theme::primary_button(ui, &pal, "  Entendi  ").clicked() {
+                done = true;
+            }
+        });
+        if done {
+            let mut cfg = self.config.clone();
+            cfg.check_updates = self.draft.check_updates;
+            cfg.use_directory = self.draft.use_directory;
+            cfg.privacy_seen = true;
+            self.draft.privacy_seen = true;
+            self.save_config(cfg);
         }
     }
 
@@ -1711,6 +2003,13 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Fechar o app apaga o suporte.json (a Drop da sessão não roda em exit()).
+        if let Conn::Active(session) = &mut self.conn {
+            session.support.remove_file();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let light = self.draft.theme == "light";
         self.pal = palette(light);
@@ -1730,6 +2029,7 @@ impl eframe::App for App {
         // Pedidos já respondidos por outro caminho (tempo esgotado, tela
         // bloqueada, worker caiu) saem da fila.
         self.approvals.retain(|a| a.reply.as_ref().is_some_and(|r| !r.is_closed()));
+        self.support_approvals.retain(|a| a.reply.as_ref().is_some_and(|r| !r.is_closed()));
         if std::mem::take(&mut self.approval_arrived) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1752,6 +2052,10 @@ impl eframe::App for App {
         self.host_chat_window(ctx);
         self.pointer_overlay(ctx);
         self.approval_modal(ctx);
+        self.support_modal(ctx);
+        self.privacy_modal(ctx);
+        self.whats_new_modal(ctx);
+        self.update_modal(ctx);
         self.identity_modal(ctx);
         self.twofa_modal(ctx);
         self.defender_modal(ctx);
